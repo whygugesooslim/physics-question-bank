@@ -3,12 +3,13 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 
 import docx
-import pymupdf
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from build_exam import export_pdfs
 from ingest_docx import embedded_choice, has_figures, missing_figure_reference, paragraph
 from pack_audit import _inspect_docx, _inspect_pdf
 
@@ -61,12 +62,15 @@ def check():
     assert '第 2 题' in word([diagram], [diagram])[0][0]
     assert '答案或解析' in word([solution], [diagram, diagram])[0][0]
 
-    with pymupdf.open() as pdf:
-        page = pdf.new_page()
-        page.insert_text((10, 50), '第 1 题 实验', fontname='china-s')
-        page.insert_text((10, 80), '实验题和填空题将答案填在题目横线上。读取图中小车的位置。', fontname='china-s')
-        page.insert_image((20, 105, 70, 155), stream=diagram)
-        raw = pdf.tobytes()
+    with TemporaryDirectory(prefix='physics-figure-') as tmp:
+        base = Path(tmp)
+        document = docx.Document()
+        document.add_heading('第 1 题  实验', level=2)
+        document.add_paragraph('实验题和填空题将答案填在题目横线上。读取图中小车的位置。')
+        document.add_picture(BytesIO(diagram))
+        document.save(base / 'figure.docx')
+        export_pdfs(None, base, base, ('figure',))
+        raw = (base / 'figure.pdf').read_bytes()
     errors, warnings = [], []
     report = _inspect_pdf(raw, '学生版', [(1, '实验')], [1], True, errors.append, warnings.append)
     assert report['images_by_question'] == [1] and not errors and not warnings, (report, errors, warnings)

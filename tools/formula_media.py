@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 from PIL import Image, ImageChops
-import pymupdf
+from pdf_io import open_pdf_render, render_page_image
 
 from init_db import ROOT, office_command, office_environment
 
@@ -81,25 +81,32 @@ def flat_wmf_text(data):
 
 def rasterize(preview_pdf):
     """Find visible ink and render the cropped formula at up to 600 DPI."""
-    with pymupdf.open(preview_pdf) as doc:
+    with open_pdf_render(preview_pdf) as doc:
         if len(doc) != 1:
             return None
         page = doc[0]
-        scale = 120 / 72
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-        image = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
-        box = ImageChops.difference(image, Image.new('RGB', image.size, 'white')).getbbox()
-        if not box:
-            return None
-        clip = pymupdf.Rect((box[0]-2)/scale, (box[1]-2)/scale, (box[2]+2)/scale, (box[3]+2)/scale)
-        clip &= page.rect
-        if clip.is_empty:
-            return None
-        scale = min(600 / 72, 1800 / max(clip.width, clip.height))
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, alpha=False)
-        if pix.width < 3 or pix.height < 3:
-            return None
-        return pix.tobytes('png')
+        try:
+            width, height = page.get_size()
+            scale = 120 / 72
+            image = render_page_image(page, scale=scale)
+            box = ImageChops.difference(image, Image.new('RGB', image.size, 'white')).getbbox()
+            if not box:
+                return None
+            x0 = max(0.0, (box[0] - 2) / scale)
+            y0 = max(0.0, (box[1] - 2) / scale)
+            x1 = min(width, (box[2] + 2) / scale)
+            y1 = min(height, (box[3] + 2) / scale)
+            if x1 <= x0 or y1 <= y0:
+                return None
+            scale = min(600 / 72, 1800 / max(x1 - x0, y1 - y0))
+            cropped = render_page_image(page, scale=scale, clip=(x0, y0, x1, y1))
+            if cropped.width < 3 or cropped.height < 3:
+                return None
+            stream = BytesIO()
+            cropped.save(stream, format='PNG')
+            return stream.getvalue()
+        finally:
+            page.close()
 
 
 def vector_previews(media, soffice=None):

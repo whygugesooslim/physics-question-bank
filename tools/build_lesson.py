@@ -15,7 +15,7 @@ from docx import Document
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import qn
 from docx.shared import Pt
-import pymupdf
+from pdf_io import pdf_page_texts_and_images
 
 from build_exam import (configure, fit_inline_images, freeze_draft, render_locked, safe_name,
                         scope_arguments, selected_scope, write_answer, write_question, write_runs)
@@ -257,33 +257,32 @@ def render_lesson(spec, items, path, *, teacher, emitted=None, number=None, toda
 
 
 def review_pdf(path, count, classroom, *, teacher):
-    with pymupdf.open(path) as pdf:
-        pages = [page.get_text() for page in pdf]
-        footer = r'(?m)^(?:教师全本|学生全本)\s*·\s*第\s*\d+\s*页[ \t]*$'
-        if not pages or any(not re.sub(footer,'',page).strip() for page in pages):
-            raise ValueError(f'{path.name} 有空页')
-        text = '\n'.join(pages)
-        range_pattern = re.compile(r'(?m)^[ \t]*第\s*(\d+)\s*题\s*(?:单选|多选|实验|计算|填空)')
-        positions = list(range_pattern.finditer(text))
-        if [int(x[1]) for x in positions] != list(range(1,count+1)):
-            raise ValueError(f'{path.name} 题号不连续或有题缺失')
-        protected = re.compile('|'.join(map(re.escape,MARKERS)))
-        segments = [text[a.end():b.start()] for a,b in zip(positions,positions[1:])] + [text[positions[-1].end():]]
-        for i,segment in enumerate(segments):
-            expected = MARKERS[:3 if i<classroom else 2] if teacher else ()
-            if tuple(protected.findall(segment)) != expected:
-                raise ValueError(f'{path.name} 第 {i+1} 题的答案、解析或教学提示异常')
-        if protected.search(text[:positions[0].start()]):
-            raise ValueError(f'{path.name} 第一题前出现保留段落标记')
-        headings = ([PLAN] if teacher else []) + [FOUNDATION,PRACTICE,HOMEWORK]
-        offsets = [text.find(label) for label in headings]
-        if -1 in offsets or offsets!=sorted(offsets) or (not teacher and PLAN in text):
-            raise ValueError(f'{path.name} 教案分节异常')
-        if '作答区' in re.sub(r'\s+','',text):
-            raise ValueError(f'{path.name} 残留旧式留白标签')
-        return dict(pages=len(pages),questions=count,answers=count if teacher else 0,
-                    explanations=count if teacher else 0,teaching=classroom if teacher else 0,
-                    images=sum(len(page.get_image_info()) for page in pdf))
+    pages, images = pdf_page_texts_and_images(path)
+    footer = r'(?m)^(?:教师全本|学生全本)\s*·\s*第\s*\d+\s*页[ \t]*$'
+    if not pages or any(not re.sub(footer,'',page).strip() for page in pages):
+        raise ValueError(f'{path.name} 有空页')
+    text = '\n'.join(pages)
+    range_pattern = re.compile(r'(?m)^[ \t]*第\s*(\d+)\s*题\s*(?:单选|多选|实验|计算|填空)')
+    positions = list(range_pattern.finditer(text))
+    if [int(x[1]) for x in positions] != list(range(1,count+1)):
+        raise ValueError(f'{path.name} 题号不连续或有题缺失')
+    protected = re.compile('|'.join(map(re.escape,MARKERS)))
+    segments = [text[a.end():b.start()] for a,b in zip(positions,positions[1:])] + [text[positions[-1].end():]]
+    for i,segment in enumerate(segments):
+        expected = MARKERS[:3 if i<classroom else 2] if teacher else ()
+        if tuple(protected.findall(segment)) != expected:
+            raise ValueError(f'{path.name} 第 {i+1} 题的答案、解析或教学提示异常')
+    if protected.search(text[:positions[0].start()]):
+        raise ValueError(f'{path.name} 第一题前出现保留段落标记')
+    headings = ([PLAN] if teacher else []) + [FOUNDATION,PRACTICE,HOMEWORK]
+    offsets = [text.find(label) for label in headings]
+    if -1 in offsets or offsets!=sorted(offsets) or (not teacher and PLAN in text):
+        raise ValueError(f'{path.name} 教案分节异常')
+    if '作答区' in re.sub(r'\s+','',text):
+        raise ValueError(f'{path.name} 残留旧式留白标签')
+    return dict(pages=len(pages),questions=count,answers=count if teacher else 0,
+                explanations=count if teacher else 0,teaching=classroom if teacher else 0,
+                images=images)
 
 
 def lesson_ids(spec):

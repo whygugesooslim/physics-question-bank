@@ -9,12 +9,11 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from docx import Document
-import pymupdf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 
 import card_store
-from build_exam import main as exam_main
+from build_exam import export_pdfs, main as exam_main
 from check_pack import build_pack
 import init_db
 from pack_adoption import adopt_pack
@@ -36,16 +35,12 @@ def artifact_fixture(directory, lock):
     ids = [item['question_id'] for item in lock['ordered_items']]
     for edition in editions.values():
         word = Document()
-        with pymupdf.open() as pdf:
-            page = pdf.new_page()
-            for number in range(1, len(ids) + 1):
-                heading = f'第{number}题 计算'
-                word.add_heading(heading, level=2)
-                word.add_paragraph('虚构题面')
-                page.insert_text((60, 60 * number), heading, fontname='china-s')
-                page.insert_text((60, 60 * number + 20), '虚构题面', fontname='china-s')
-            pdf.save(directory / f'{edition}.pdf')
+        for number in range(1, len(ids) + 1):
+            heading = f'第{number}题 计算'
+            word.add_heading(heading, level=2)
+            word.add_paragraph('虚构题面')
         word.save(directory / f'{edition}.docx')
+    export_pdfs(None, directory, directory, tuple(editions.values()))
     audit = write_layout_audit(directory, lock, editions, {edition: ids for edition in editions})
     assert not audit['hard_failures'] and audit['warnings'], audit
     return audit

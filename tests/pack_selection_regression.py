@@ -10,7 +10,6 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from docx import Document
-import pymupdf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 
@@ -280,8 +279,8 @@ def run(root):
             assert texts == [p.text for p in Document(original_dir/word).paragraphs]
             assert all(f'虚构练习 {int(ident[1:], 16)}' in texts for ident in result['ids']), texts
             pdf = f'{edition}.pdf'
-            with pymupdf.open(one_step_dir/pdf) as combined, pymupdf.open(original_dir/pdf) as separate:
-                assert [page.get_text() for page in combined] == [page.get_text() for page in separate]
+            from pdf_io import pdf_page_texts
+            assert pdf_page_texts(one_step_dir/pdf) == pdf_page_texts(original_dir/pdf)
         assert {row[0] for row in conn.execute('SELECT question_id FROM student_history')} == {used, old_null}
 
         numbered = root/'numbered.json'

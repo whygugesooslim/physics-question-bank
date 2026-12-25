@@ -21,7 +21,7 @@ from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 from docx.text.paragraph import Paragraph
-import pymupdf
+from pdf_io import PdfError, pdf_page_count
 from PIL import Image
 from lxml import etree
 
@@ -898,9 +898,8 @@ def render_exam_lock(path, output, soffice, *, today=None):
             for edition in editions.values():
                 pdf = work / (edition + '.pdf')
                 try:
-                    with pymupdf.open(pdf) as document:
-                        pages = document.page_count
-                except (pymupdf.FileDataError, FileNotFoundError):
+                    pages = pdf_page_count(pdf)
+                except (PdfError, FileNotFoundError):
                     continue  # The layout audit records the failed artifact.
                 cache_page_count(work / (edition + '.docx'), pages)
     elif template == 'lesson':

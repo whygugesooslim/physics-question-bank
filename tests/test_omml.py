@@ -7,13 +7,13 @@ import unittest
 from docx import Document
 from docx.oxml import parse_xml
 from lxml import etree
-import pymupdf
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tools'))
 from build_exam import export_pdfs
 from omml import omml
 from merge_vision_cards import paragraph_runs
+from pdf_io import pdf_page_texts
 
 NS={'m':'http://schemas.openxmlformats.org/officeDocument/2006/math'}
 EXAMPLES=(r'10\%\sim20\%',r'(v/t)^2',r'[v_0+(a t)]^2',
@@ -49,14 +49,13 @@ class FormulaTest(unittest.TestCase):
                 doc.add_paragraph()._p.append(parse_xml(omml(formula,11.5,strict=True)))
             doc.save(base/'formulas.docx')
             export_pdfs(None,base,base,('formulas',))
-            with pymupdf.open(base/'formulas.pdf') as pdf:
-                rendered=''.join(p.get_text() for p in pdf)
-                self.assertIn('%',rendered)
-                self.assertIn('238',re.sub(r'\s','',rendered))
-                self.assertIn('94',re.sub(r'\s','',rendered))
-                self.assertIn('Pu',re.sub(r'\s','',rendered))
-                self.assertNotRegex(rendered,r'\\|(?:widehat|mathrm|lvert|rvert|sim|angle|leq)')
-                self.assertNotIn('\ufffd',rendered)
+            rendered=''.join(pdf_page_texts(base/'formulas.pdf'))
+            self.assertIn('%',rendered)
+            self.assertIn('238',re.sub(r'\s','',rendered))
+            self.assertIn('94',re.sub(r'\s','',rendered))
+            self.assertIn('Pu',re.sub(r'\s','',rendered))
+            self.assertNotRegex(rendered,r'\\|(?:widehat|mathrm|lvert|rvert|sim|angle|leq)')
+            self.assertNotIn('\ufffd',rendered)
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

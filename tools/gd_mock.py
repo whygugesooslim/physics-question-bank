@@ -2,7 +2,7 @@
 import json
 import re
 
-import pymupdf
+from pdf_io import pdf_page_texts_and_images
 
 from card_store import CARD_ID
 
@@ -82,35 +82,34 @@ def check_types(items):
 
 
 def review_pdf(path, points, answer):
-    with pymupdf.open(path) as pdf:
-        pages = [page.get_text() for page in pdf]
-        footer = r'(?m)^(?:学生版|答案版)\s*·\s*第\s*\d+\s*页[ \t]*$'
-        if not pages or any(not re.sub(footer,'',page).strip() for page in pages):
-            raise ValueError(f'{path.name} 有空页')
-        text = '\n'.join(pages)
-        compact = re.sub(r'\s+', '', text)
-        first = re.sub(r'\s+', '', pages[0])
-        if re.sub(r'\s+', '', f'本试卷共 {len(pages)} '+PAPER_TOTAL) not in first:
-            raise ValueError(f'{path.name} 卷头页数或考试说明不符')
-        headers = [title for title,_ in SECTIONS]
-        found_sections = re.findall('|'.join(map(re.escape,headers)), compact)
-        if found_sections != headers or any(re.sub(r'\s+','',rule) not in compact for _,rule in SECTIONS):
-            raise ValueError(f'{path.name} 分节标题缺失或顺序异常')
-        heading = re.compile(r'(?m)^[ \t]*第\s*(\d+)\s*题\s*（\s*(\d+)\s*分\s*）')
-        matches = list(heading.finditer(text))
-        labels = [m.groups() for m in matches]
-        if [(int(n),int(p)) for n,p in labels] != list(enumerate(points,1)):
-            raise ValueError(f'{path.name} 题号或分值异常：{labels}')
-        marker = re.compile('【答案】|【解析】')
-        markers = marker.findall(compact)
-        sections = [text[a.end():b.start()] for a,b in zip(matches,matches[1:])]
-        sections.append(text[matches[-1].end():])
-        if marker.search(text[:matches[0].start()]) or any(
-                marker.findall(section) != (['【答案】','【解析】'] if answer else [])
-                for section in sections):
-            raise ValueError(f'{path.name} 答案或解析段异常')
-        if '作答区' in compact:
-            raise ValueError(f'{path.name} 残留旧式留白标签')
-        return dict(pages=len(pages), questions=len(labels), points=sum(points),
-                    answers=markers.count('【答案】'), explanations=markers.count('【解析】'),
-                    images=sum(len(p.get_image_info()) for p in pdf))
+    pages, images = pdf_page_texts_and_images(path)
+    footer = r'(?m)^(?:学生版|答案版)\s*·\s*第\s*\d+\s*页[ \t]*$'
+    if not pages or any(not re.sub(footer,'',page).strip() for page in pages):
+        raise ValueError(f'{path.name} 有空页')
+    text = '\n'.join(pages)
+    compact = re.sub(r'\s+', '', text)
+    first = re.sub(r'\s+', '', pages[0])
+    if re.sub(r'\s+', '', f'本试卷共 {len(pages)} '+PAPER_TOTAL) not in first:
+        raise ValueError(f'{path.name} 卷头页数或考试说明不符')
+    headers = [title for title,_ in SECTIONS]
+    found_sections = re.findall('|'.join(map(re.escape,headers)), compact)
+    if found_sections != headers or any(re.sub(r'\s+','',rule) not in compact for _,rule in SECTIONS):
+        raise ValueError(f'{path.name} 分节标题缺失或顺序异常')
+    heading = re.compile(r'(?m)^[ \t]*第\s*(\d+)\s*题\s*（\s*(\d+)\s*分\s*）')
+    matches = list(heading.finditer(text))
+    labels = [m.groups() for m in matches]
+    if [(int(n),int(p)) for n,p in labels] != list(enumerate(points,1)):
+        raise ValueError(f'{path.name} 题号或分值异常：{labels}')
+    marker = re.compile('【答案】|【解析】')
+    markers = marker.findall(compact)
+    sections = [text[a.end():b.start()] for a,b in zip(matches,matches[1:])]
+    sections.append(text[matches[-1].end():])
+    if marker.search(text[:matches[0].start()]) or any(
+            marker.findall(section) != (['【答案】','【解析】'] if answer else [])
+            for section in sections):
+        raise ValueError(f'{path.name} 答案或解析段异常')
+    if '作答区' in compact:
+        raise ValueError(f'{path.name} 残留旧式留白标签')
+    return dict(pages=len(pages), questions=len(labels), points=sum(points),
+                answers=markers.count('【答案】'), explanations=markers.count('【解析】'),
+                images=images)

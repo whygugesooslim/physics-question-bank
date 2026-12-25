@@ -14,7 +14,7 @@ def main():
     parser.add_argument('--soffice', type=Path, help='LibreOffice 可执行文件路径')
     args = parser.parse_args()
     try:
-        for module in ('lxml.etree', 'docx', 'PIL.Image', 'pymupdf', 'openpyxl'):
+        for module in ('lxml.etree', 'docx', 'PIL.Image', 'pypdf', 'pdfplumber', 'pypdfium2', 'openpyxl'):
             importlib.import_module(module)
         for name in ('NotoSerifCJKsc-Regular.otf', 'NotoSerifCJKsc-Bold.otf',
                      'LiberationSerif-Regular.ttf', 'LiberationSerif-Bold.ttf',

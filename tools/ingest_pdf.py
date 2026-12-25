@@ -1,42 +1,36 @@
 """Stage verified text-PDF pairs as searchable cards with self-contained source crops."""
 import argparse
+from io import BytesIO
 import json
 from pathlib import Path
 import re
 
-import pymupdf
-
 from ingest_docx import (HEADER, NOISE, PREFACE, SECTION, digest, paragraph, parse_packets,
                          run_shard, write_card)
 from init_db import PDF_CONFIG, ROOT, config, json_line
+from pdf_io import extract_pdf_lines, open_pdf_render, render_page_image
 
 CHINESE=re.compile(r'[\u3400-\u9fff]')
 PAGE_NO=re.compile(r'^(?:第\s*\d+\s*页(?:.*共.*页)?|\d+/\d+)$')
 COMPACT_KEY=re.compile(r'^\s*(?:题号|答案)\s*[:：]?\s+(.*)$')
 
 
-def line_packets(doc):
+def line_packets(path):
     packets=[]
-    for page_no,page in enumerate(doc,1):
+    page_count,pages=extract_pdf_lines(path)
+    for page_no,_width,page_height,items in pages:
         lines=[]
         # Original extraction order is retained. Multicolumn papers need a separate reading-order review.
-        for block in page.get_text('dict', flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)['blocks']:
-            for line in block.get('lines',[]):
-                runs=[]
-                for span in line['spans']:
-                    value=span['text'].replace('\u00ad','')
-                    style={'align':'superscript'} if span['flags'] & 1 else None
-                    runs.append(dict(kind='text',value=value,**({'style':style} if style else {})))
-                text=''.join(r['value'] for r in runs).strip()
-                y=line['bbox'][1]
-                if (not text or PAGE_NO.fullmatch(text) or NOISE.fullmatch(text)
-                        or text.isdecimal() and (y<33 or y>page.rect.height-32)):
-                    continue
-                lines.append((text,runs,line['bbox']))
+        for text,runs,bbox in items:
+            y=bbox[1]
+            if (not text or PAGE_NO.fullmatch(text) or NOISE.fullmatch(text)
+                    or text.isdecimal() and (y<33 or y>page_height-32)):
+                continue
+            lines.append((text,runs,bbox))
         for number,(text,runs,bbox) in enumerate(lines,1):
             packets.append(dict(paragraph(runs),position=page_no*10000+number,plain=text,star=None,
                                 issues=[],page=page_no,bbox=bbox))
-    return packets
+    return page_count,packets
 
 
 
@@ -89,24 +83,32 @@ def source_crop(doc, packets, offset, end, assets, *, category):
     result=[]
     for page_no in range(first['page'],last['page']+1):
         page=doc[page_no-1]
-        top=max(0,first['bbox'][1]-3) if page_no==first['page'] else 8
-        if following and following['page']==page_no:
-            bottom=max(top+1,following['bbox'][1]-0.3)
-        elif page_no==last['page']:
-            bottom=min(page.rect.height,max(last['bbox'][3]+8,page.rect.height*.93))
-        else:
-            bottom=page.rect.height-8
-        clip=pymupdf.Rect(10,top,page.rect.width-10,min(page.rect.height,bottom))
-        if clip.is_empty:
-            continue
-        bitmap=page.get_pixmap(dpi=260,clip=clip,alpha=False)
-        raw=bitmap.tobytes('png')
+        try:
+            page_width,page_height=page.get_size()
+            top=max(0.0,first['bbox'][1]-3) if page_no==first['page'] else 8.0
+            if following and following['page']==page_no:
+                bottom=max(top+1,following['bbox'][1]-0.3)
+            elif page_no==last['page']:
+                bottom=min(page_height,max(last['bbox'][3]+8,page_height*.93))
+            else:
+                bottom=page_height-8.0
+            x0,x1=10.0,page_width-10.0
+            y0,y1=top,min(page_height,bottom)
+            if x1<=x0 or y1<=y0:
+                continue
+            image=render_page_image(page,dpi=260,clip=(x0,y0,x1,y1))
+            stream=BytesIO()
+            image.save(stream,format='PNG')
+            raw=stream.getvalue()
+        finally:
+            page.close()
         sha=digest(raw)
         filename=sha[:24]+'.png'
         assets[filename]=raw
-        width=min(round(clip.width*12700),5400000)
+        clip_width,clip_height=x1-x0,y1-y0
+        width=min(round(clip_width*12700),5400000)
         result.append(paragraph([dict(kind='image',path='assets/'+filename,sha256=sha,
-                                      width_emu=width,height_emu=round(width*clip.height/clip.width),
+                                      width_emu=width,height_emu=round(width*clip_height/clip_width),
                                       conversion=category)]))
     return result
 
@@ -115,12 +117,12 @@ def parse_pdf(task):
     paper,pool,topic,ref,mapping,pair,expected = task
     answer_path,answer_ref=pair
     assets={}
-    with pymupdf.open(paper) as doc, pymupdf.open(answer_path) as answer_doc:
-        packets=line_packets(doc)
-        answer_packets=line_packets(answer_doc)
+    question_pages,packets=line_packets(paper)
+    answer_pages,answer_packets=line_packets(answer_path)
+    with open_pdf_render(paper) as doc, open_pdf_render(answer_path) as answer_doc:
         cards,stats=parse_packets(packets,pool,topic,ref,mapping,
                                   supplement=(fix_pdf_marker_stacks(answer_packets),answer_ref))
-        stats.update(question_pages=len(doc),answer_pages=len(answer_doc),expected=expected)
+        stats.update(question_pages=question_pages,answer_pages=answer_pages,expected=expected)
         if stats['recognized'] != expected:
             stats['sequence_mismatch']=True
         positions={p['position']:i for i,p in enumerate(packets)}

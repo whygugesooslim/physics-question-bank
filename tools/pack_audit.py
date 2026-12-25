@@ -9,7 +9,7 @@ import re
 from tempfile import NamedTemporaryFile
 
 import docx
-import pymupdf
+from pdf_io import pdf_audit_pages, pdf_versions
 
 from ingest_docx import figures, missing_figure_reference, prompt_blocks
 from layout import layout_digest
@@ -106,44 +106,39 @@ def _inspect_pdf(raw, edition, headings, word_images, student, hard, warn):
     current = None
     has_marks = False
     extraction_uncertain = False
-    with pymupdf.open(stream=raw, filetype='pdf') as pdf:
-        if not pdf.is_pdf or pdf.needs_pass or not pdf.page_count:
-            raise ValueError('PDF 无法读取或为零页')
-        for page in pdf:
-            lines = [line.strip() for line in page.get_text(sort=True).splitlines() if line.strip()]
-            body = [line for line in lines if not footer.fullmatch(line)]
-            info = page.get_image_info()
-            page_images = len(info)
-            # Read coordinates without extracting or decoding all embedded bitmaps.
-            events = [(image['bbox'][1], 1, None) for image in info]
-            blocks = page.get_text('dict', flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
-            for block in blocks['blocks']:
-                for line in block.get('lines', []):
-                    label = _question(''.join(span['text'] for span in line['spans']))
-                    if label in headings:
-                        events.append((line['bbox'][1], 0, label[0]))
-            for _, is_image, number in sorted(events):
-                if is_image:
-                    placements[current] += 1
-                else:
-                    current = number
-            images += page_images
-            has_marks |= any(kind != 'ignore-text' and page.rect.intersects(pymupdf.Rect(rect))
-                             for kind, rect in page.get_bboxlog())
-            if len(''.join(body)) < 30:
-                warn(f'第 {page.number + 1} 页文字稀少或为空，可能为留白或图形内容')
-            body_text = '\n'.join(body)
-            if BAD_TEXT.search(body_text):
-                extraction_uncertain = True
-                warn(f'第 {page.number + 1} 页有疑似文字提取乱码')
-            if not body and page_images:
-                extraction_uncertain = True
-            if RAW_MARKUP.search(body_text):
-                warn(f'第 {page.number + 1} 页有疑似未渲染的 LaTeX 或 ##')
-            if student and re.search(r'【(?:答案|解析|教学提示)】|(?:参考)?答案[：:]', re.sub(r'\s+', '', body_text)):
-                warn(f'第 {page.number + 1} 页提取到答案或教师专用标记')
-            found.extend(question for line in body if (question := _question(line)) is not None)
-        pages = pdf.page_count
+    pdf_pages = pdf_audit_pages(raw)
+    for page in pdf_pages:
+        lines = page['lines']
+        body = [line for line in lines if not footer.fullmatch(line)]
+        image_tops = page['image_tops']
+        page_images = len(image_tops)
+        # Read coordinates without extracting or decoding all embedded bitmaps.
+        events = [(top, 1, None) for top in image_tops]
+        for top, text in page['line_items']:
+            label = _question(text)
+            if label in headings:
+                events.append((top, 0, label[0]))
+        for _, is_image, number in sorted(events):
+            if is_image:
+                placements[current] += 1
+            else:
+                current = number
+        images += page_images
+        has_marks |= page['has_marks']
+        if len(''.join(body)) < 30:
+            warn(f'第 {page["number"] + 1} 页文字稀少或为空，可能为留白或图形内容')
+        body_text = '\n'.join(body)
+        if BAD_TEXT.search(body_text):
+            extraction_uncertain = True
+            warn(f'第 {page["number"] + 1} 页有疑似文字提取乱码')
+        if not body and page_images:
+            extraction_uncertain = True
+        if RAW_MARKUP.search(body_text):
+            warn(f'第 {page["number"] + 1} 页有疑似未渲染的 LaTeX 或 ##')
+        if student and re.search(r'【(?:答案|解析|教学提示)】|(?:参考)?答案[：:]', re.sub(r'\s+', '', body_text)):
+            warn(f'第 {page["number"] + 1} 页提取到答案或教师专用标记')
+        found.extend(question for line in body if (question := _question(line)) is not None)
+    pages = len(pdf_pages)
     if not has_marks:
         hard('PDF 各页均无可见绘制内容')
     known_suffixes = {suffix for _, suffix in headings}
@@ -191,7 +186,7 @@ def write_layout_audit(directory, lock, editions, emitted, *, rendering=None, to
                                'question_figures'],
                  rendering=rendering if rendering is not None else {},
                  tool_versions={**(tool_versions or {}), 'python': platform.python_version(),
-                                'python-docx': docx.__version__, 'pymupdf': pymupdf.VersionBind})
+                                'python-docx': docx.__version__, **pdf_versions()})
     for n, card in enumerate(cards, 1):
         if missing_figure_reference(card):
             audit['warnings'].append(f'第 {n} 题 {card["id"]} 题面引用插图但学生版无图，须核对原题')
