@@ -6,7 +6,7 @@ import re
 import shutil
 from unicodedata import normalize
 
-from card_store import card_directory, read_card
+from card_store import corrected_identities, card_directory, read_card
 from ingest_docx import (all_runs, answer_fingerprint, asset_refs, card_identity, digest,
                          has_family_version, insert_card, load_staged, materialize_family,
                          embedded_choice, missing_figure_reference, record_source, visible, write_card)
@@ -123,26 +123,29 @@ def review_batch(db, grouped, topics, known_topics, submissions, profiles, versi
             'SELECT question_id,pool,source_file,source_position FROM question_sources'):
         key = source_key(dict(pool=pool, source_file=path, index_position=position))
         owners[key].add(ident)
+    aliases = corrected_identities(db)
     claims = defaultdict(set)
     for ident, variants in grouped.items():
         for _, card, _ in variants:
-            claims[source_key(card['source'])].add(ident)
+            claims[source_key(card['source'])].add(aliases.get(card['content_hash'], (ident,))[0])
 
     results, publications, attachments = [], [], []
     for ident, variants in sorted(grouped.items()):
         profile = profiles.get(ident)
+        key = variants[0][1]['content_hash']
+        target, fingerprint = aliases.get(key, (ident, key))
         row = db.execute('SELECT id,card_relpath,status FROM questions WHERE content_hash=?',
-                         (variants[0][1]['content_hash'],)).fetchone()
+                         (fingerprint,)).fetchone()
         live = None
         if row:
-            if row['id'] != ident:
+            if row['id'] != target:
                 raise ValueError(f'主库正文指纹与题卡 ID 不一致：{ident}')
-            live = read_card(ident, row['card_relpath'])
+            live = read_card(target, row['card_relpath'])
         candidates = []
         for incoming, card, result in variants:
             issues = assess(card, topics.get(ident), known_topics, submissions.get(ident), profile, version)
             key = source_key(card['source'])
-            source_blocked = bool((owners[key] | claims[key]) - {ident})
+            source_blocked = bool((owners[key] | claims[key]) - {target})
             try:
                 assets = verified_assets(card, incoming.parent)
             except (OSError, ValueError) as exc:
@@ -179,11 +182,12 @@ def review_batch(db, grouped, topics, known_topics, submissions, profiles, versi
                 result.update(outcome='needs_review', issues=sorted(issues))
             else:
                 key = source_key(card['source'])
-                if ident in owners[key]:
+                result['question_id'] = target
+                if target in owners[key]:
                     result.update(outcome='already_attached', issues=[])
                 else:
-                    owners[key].add(ident)
-                    attachments.append(dict(id=ident, source=card['source']))
+                    owners[key].add(target)
+                    attachments.append(dict(id=target, source=card['source']))
                     result.update(outcome='new_ready' if item is chosen and live is None else 'attach_source',
                                   issues=[])
             results.append(result)

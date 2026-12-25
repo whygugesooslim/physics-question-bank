@@ -11,6 +11,7 @@ import json
 from math import isfinite
 from pathlib import Path
 import re
+import sys
 
 
 LAYOUT_PATH = Path(__file__).resolve().parents[1] / 'config/layout.json'
@@ -75,6 +76,10 @@ def _validate(raw):
     fonts = raw['fonts']
     for key in ('chinese', 'chinese_fallback', 'latin', 'latin_fallback', 'math', 'math_fallback'):
         _text('fonts', key, fonts.get(key))
+
+    for key in ('chinese_macos', 'math_macos'):
+        if key in fonts:
+            _text('fonts', key, fonts[key])
 
     sizes = raw['sizes_pt']
     for key in ('body', 'title', 'section', 'lesson_major', 'footer', 'badge', 'inline_math'):
@@ -173,7 +178,11 @@ def layout_digest():
 def font(role):
     """Return the bundled face for a role, or the fallback declared in layout.json."""
     fonts = layout()['fonts']
-    return fonts[role] if (FONTS_PATH/FONT_FILES[role]).is_file() else fonts[role + '_fallback']
+    if (FONTS_PATH/FONT_FILES[role]).is_file() or sys.platform.startswith('linux'):
+        return fonts[role]
+    if sys.platform == 'darwin' and role + '_macos' in fonts:
+        return fonts[role + '_macos']
+    return fonts[role + '_fallback']
 
 
 def check_answer_space(value, label='answer_space_cm'):

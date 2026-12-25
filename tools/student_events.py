@@ -174,7 +174,7 @@ def add_note(db, *, student, text, event_id=None, occurred_at=None, kind='note',
         old = _event(db, event_id)
         if old:
             if any(old[key] != value for key, value in fields.items()) or (
-                    occurred_at is not None and old['occurred_at'] != occurred_at):
+                    occurred_at is not None and _time(old['occurred_at'], 'occurred_at') != occurred_at):
                 raise StudentError('EVENT_ID_CONFLICT', '事件 ID 已用于另一条记录', event_id=event_id)
             return dict(status='already_recorded', event_id=event_id, student=student)
         if corrects_event_id:
@@ -332,7 +332,7 @@ def _normalize_progress(row, event, *, correction):
         fact['expected'] = _expected(row, PROGRESS_SNAPSHOT)
     if 'since' in row or not correction:
         since = _time(row.get('since', event['occurred_at']), 'since')
-        if since > event['occurred_at'] or since > _now():
+        if since > _time(event['occurred_at'], 'occurred_at') or since > _now():
             raise StudentError('INVALID_PAYLOAD', '进度生效时间晚于事实发生时间或当前时间', since=since)
         fact['since'] = since
     return fact
@@ -462,7 +462,7 @@ def _check_correction(db, event, fact, old, key):
         except StudentError:
             # Some legacy rows have no parseable timestamp. Their exact snapshot still protects the target.
             continue
-        if event['occurred_at'] < previous:
+        if _time(event['occurred_at'], 'occurred_at') < previous:
             raise StudentError('CORRECTION_CONFLICT', '更正发生时间早于当前事实', target=list(key))
 
 
@@ -612,7 +612,7 @@ def record_adopt_event(db, lock, adopted_at):
     with _write(db):
         old = _event(db, event_id)
         if old:
-            if (old['kind'], old['source'], old['occurred_at'], old['structured_json']) != (
+            if (old['kind'], old['source'], _time(old['occurred_at'], 'occurred_at'), old['structured_json']) != (
                     'adopt', 'system', when, json_line(structured)):
                 raise StudentError('EVENT_ID_CONFLICT', '采用事件 ID 已用于另一条记录', event_id=event_id)
             return dict(status='already_recorded', event_id=event_id)

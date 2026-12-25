@@ -8,8 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
+from _test_setup import ROOT
 
 from history_migration import history_coverage
 from init_db import BANK_META, _BANK_SCHEMA

@@ -4,10 +4,9 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import sqlite3
-import sys
 from tempfile import TemporaryDirectory
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import _test_setup  # Make sibling tools importable.
 
 from history_migration import migrate_history
 from init_db import BANK_META, SCHEMA, _BANK_SCHEMA, history_coverage

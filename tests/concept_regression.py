@@ -8,8 +8,7 @@ import sys
 from contextlib import closing
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT/'tools'))
+from _test_setup import ROOT
 
 from build_concepts import read_vocab, sync_vocab
 from init_db import BANK_META, CONCEPT_SCHEMA, SCHEMA, ensure_concept_tables

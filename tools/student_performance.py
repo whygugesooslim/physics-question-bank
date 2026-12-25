@@ -173,7 +173,7 @@ def mastery(db, student, version):
                                sample_insufficient=split['independent']['scored_questions'] < 3)
     ranked = sorted((ident for ident, item in concepts.items() if not item['sample_insufficient']),
                     key=lambda ident: (concepts[ident]['groups']['independent']['score_rate'], ident))
-    conditions = query_conditions(rows, concepts, ranked, gaps)
+    conditions = query_conditions(rows, concepts, gaps)
     return dict(student=student, title=TITLE, rubric_version=version, groups=groups, concepts=concepts,
                 sample_insufficient=groups['independent']['scored_questions'] < 3, ranked_concepts=ranked,
                 coverage_gaps=list(gaps.values()), query_conditions=conditions, recent_results=rows[:5])
@@ -213,22 +213,24 @@ def has_difficulty(group):
     return group['earned'] < group['possible'] or group['partial_without_score'] > 0
 
 
-def query_conditions(rows, concepts, ranked, gaps):
+def query_conditions(rows, concepts, gaps):
     conditions = []
-    ordered = ranked + [ident for ident in concepts if ident not in ranked]
-    for ident in ordered:
-        groups = concepts[ident]['groups']
-        evidence = [kind for kind in ('independent', 'unknown') if has_difficulty(groups[kind])]
-        if evidence:
-            conditions.append(dict(filters={'concept': [ident], 'role': 'primary'}, assistance=evidence,
+    # Keep the three-question threshold for the formal ranking. Practice can
+    # address a recent difficulty even with few samples, labelled as such.
+    def priority(ident):
+        group = concepts[ident]['groups']['independent']
+        rate = group['score_rate']
+        return (rate is None, rate, -group['scored_questions'], ident)
+
+    for ident in sorted(concepts, key=priority):
+        if has_difficulty(concepts[ident]['groups']['independent']):
+            conditions.append(dict(filters={'concept': [ident], 'role': 'primary'}, assistance=['independent'],
                                    sample_insufficient=concepts[ident]['sample_insufficient']))
-    gap_rows = [row for row in rows if row['question_id'] in gaps]
+    gap_rows = [row for row in rows if row['question_id'] in gaps and row['assistance'] == 'independent']
     clues = defaultdict(set)
-    groups = summarize(gap_rows)
-    evidence = [row for kind in ('independent', 'unknown') for row in groups[kind]['evidence']
+    evidence = [row for row in group_evidence(gap_rows)['evidence']
                 if row['earned'] < row['possible']]
-    evidence.extend(row for row in gap_rows if row['assistance'] != 'assisted'
-                    and row['status'] == 'partial' and score_pair(row) is None)
+    evidence.extend(row for row in gap_rows if row['status'] == 'partial' and score_pair(row) is None)
     for row in evidence:
         if row['topic_code']:
             clues['topic', row['topic_code']].add(row['assistance'])

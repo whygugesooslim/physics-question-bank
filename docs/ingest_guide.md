@@ -15,6 +15,12 @@
 
 ## 二、按题源类型执行
 
+Word 导入默认按文档本身解析。若某个版本有已核实的星级图标或错位解析，可在本机 `config/docx_local.json` 中按文件名设置例外。`badges` 将内嵌图片名对应到星级。`delayed_solution` 仅在题池、前后题的年份、地区、题号和解析开头全部匹配时，将错位的解析归回前题。两项都可省略。
+
+```json
+{"示例题集.docx":{"badges":{"image7.jpeg":3},"delayed_solution":{"pool":"05","previous":[2024,"甲地","8"],"current":[2024,"乙地","9"],"prefix":"解析 示例文本"}}}
+```
+
 ### 1. Word 试卷（DOCX）
 
 先拆到 `shards/` 下新建的隔离分片目录。`--pool 04` 用于日常/模拟试卷，`--pool 05` 用于十年真题；有独立答案文档时加 `--answer-file`，统一板块或批量板块映射可传 `--topic` / `--topic-map`：

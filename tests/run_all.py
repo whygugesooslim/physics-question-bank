@@ -7,10 +7,13 @@ import sys
 TESTS = Path(__file__).resolve().parent
 SCRIPTS = (
     'test_omml.py',
+    'portability_regression.py',
     'test_mathtype_omml.py',
     'query_bank_regression.py',
     'concept_regression.py',
+    'test_annotation_cli.py',
     'semantic_regression.py',
+    'sample_bank_regression.py',
     'vision_merge_regression.py',
     'figure_regression.py',
     'student_profile_regression.py',

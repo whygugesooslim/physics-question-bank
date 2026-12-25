@@ -4,6 +4,23 @@
 
 导出 PDF 时，可用 `--soffice` 或环境变量 `SOFFICE_PATH` 指定 LibreOffice。未指定时会查找本地便携包与系统安装。使用外部模型标注时，应先检查待处理的题目、图片与路径，避免混入学生资料。
 
+## 选择题库
+
+运行 `python3.12 examples/demo.py` 可直接查询内置真题。安装组卷依赖后，运行 `"$PY" examples/demo.py --export 交付/高考示例` 即可按演示的选题结果出卷。
+
+| 入口 | 读取位置 | 用途 |
+|---|---|---|
+| `query_bank.py --sample` | `examples/gaokao_sample/` | 只查示例，支持年份、考区、难度、教学进度、题族和语义检索 |
+| `build_exam.py --sample --ids ...` | 同上 | 手选真题，生成通用双版草稿，不接收学生姓名 |
+| 不加 `--sample` | 根目录 `db/` 和 `cards/` | 查询或使用自己的完整库，学情与正式采用只在这里处理 |
+
+两套库各自读取相邻的语义索引和题卡。缺少根库时，默认检索提示安装方式，不会悄悄切到示例数据。要自行挑选，先运行第一行，按每题开头的 ID 修改第二行，输出目录请使用新目录。
+
+```sh
+"$PY" tools/query_bank.py --sample --year 2024 --topic P5 --level L2 --up-to P5 --limit 10
+"$PY" tools/build_exam.py --sample --ids Q2f57a5e1748d4af899a8305d Q2a5519f95de9f9610a25efd7 --theme 天体运动 --number 01 --up-to P5 --output-dir 交付/手选示例
+```
+
 ## 核心概念
 
 - **可用状态（`ready`）**：题卡通过发布门禁。新选题还要求当前活动版本有已评级整题画像。
@@ -129,6 +146,8 @@ JSON 每题返回精简 `concepts` 和 `scope_status`。有进度条件且使用
   --up-to P7 --level L2-L4 --type 计算 --unique-family --json --with-meta --limit 5
 ```
 
+新库通过 SQLite 触发器记录检索语料变更。旧库可运行 `python tools/build_semantic_index.py --enable-revision` 一次，安装触发器并重建索引。常规重建省略该参数。未升级的库和旧索引仍用完整摘要核验。题卡正文和选项变更须按修订流程写入新路径，学情记录不影响语料版本。
+
 索引使用共享的中文二元组预切分，保留独立物理量、英文、数字及运算符词元。SQLite FTS5 用 `unicode61` 分词，按受控词名称及别名、破题、事实、题干、选项依次加权计算 BM25。描述识别到的词表 ID 再给对应题加分。无受控标签的题仍可用题干、画像或活跃题卡的选项召回。
 
 全部合规题参与排序。语义分数为主序，`--sort` 用于同分时排序。随后选题族代表，再执行分页。带有效语义词元且使用 `--json --with-meta` 时，`semantic_matches` 统计硬过滤后得正分的题，`total` 统计含零分题在内的合规候选。使用 `--unique-family` 时两项均按题族计数。空描述或纯分隔标点走常规排序。省略 `--semantic` 时不打开旁路索引，原有输出格式与顺序照常。
@@ -150,12 +169,14 @@ JSON 每题返回精简 `concepts` 和 `scope_status`。有进度条件且使用
 
 ### 生产考点扫描与分波合库
 
-此功能面向已有大规模题库和校准集的使用者。完整包随附校准集。自行建库时，扫描工具要求在本机准备 `tests/fixtures/concept_gold.jsonl`，包含主库中 90 个不同题号，每行 JSON 含 `question_id`。扫描会排除这些题及其题族。模型标注需要另行配置外部工具。
+此功能面向已有大规模题库和校准集的使用者。完整包随附校准集。自行建库时，扫描工具要求在本机准备 `tests/fixtures/concept_gold.jsonl`，包含主库中 90 个不同题号，每行 JSON 含 `question_id`。扫描会排除这些题及其题族。
+
+生产扫描使用 Codex CLI。用 `--model` 指定模型，或在[本机标注配置](concept_annotation_spec.md#批量与合议)中设置 `scan_model`。`--prepare-only` 只在本机准备任务。续跑时模型名必须与首次记录一致。
 
 ```sh
 SCAN=shards/concept_full_next
-"$PY" tools/run_concept_scan.py --mode full --batch-size 20 --workers 8 --auto-merge --out-dir "$SCAN" --prepare-only
-"$PY" tools/run_concept_scan.py --mode full --batch-size 20 --workers 8 --auto-merge --out-dir "$SCAN"
+"$PY" tools/run_concept_scan.py --model "$MODEL" --mode full --batch-size 20 --workers 8 --auto-merge --out-dir "$SCAN" --prepare-only
+"$PY" tools/run_concept_scan.py --model "$MODEL" --mode full --batch-size 20 --workers 8 --auto-merge --out-dir "$SCAN"
 ```
 
 首次运行按主库当前待核题冻结任务。全扫默认目录为 `shards/concept_full/`；新批次用 `--out-dir` 指定独立目录。续跑沿用目录与冻结参数。结果、进度和合库快照按波保存，失败题进入 `retry_queue.jsonl`，余量见 `final_scan_summary.json` 的 `retry_remaining`。
@@ -164,7 +185,7 @@ SCAN=shards/concept_full_next
 
 ### 活动难度版本与兼容迁移
 
-`bank_meta.active_rubric_version` 是运行时活动版本的唯一来源。全新库默认 `4d-v2`，已有库补建该键时默认 `4d-v1`。已有值在初始化和迁移时保留。更新已有库可单独运行：
+`bank_meta.active_rubric_version` 是运行时活动版本的唯一来源。新库和缺少该键的旧库均默认使用 `4d-v2`。已明确登记的版本保持不变。V1 已退役，仅保留历史兼容，旧分数不能直接改标为 V2。更新已有库可单独运行：
 
 ```sh
 "$PY" tools/init_db.py --migrate-profiles-only
@@ -210,7 +231,7 @@ RUN=shards/family_v2/run_001
 "$PY" tools/build_lesson.py --lock "$OUT/pack_lock.json"
 ```
 
-- **广东模拟卷**：`single_choice` 放 7 道单选 ID，`multiple_choice` 放 3 道多选 ID，`non_choice` 放 5 道实验、计算或填空对象（总分 54 分，默认 `7/9/10/13/15` 分，可通过 `points` 调整，也可用 `kind`、`number` 与 `answer_space_cm` 指定卷头和留白）。仅 `--gd-mock` 依据 [config/paper_structure.json](../config/paper_structure.json) 校验非选择题槽位（第 11、12 题为实验题，第 13–15 题为计算题且第 13 题模块在热学／光学／振动间随机轮换，不提供指定入口）、三层池化配比与单模块护栏（`P17` 实验题按锁中 `scope_snapshot` 所考学科计入对应模块），全部只告警不阻断并写入 `layout_audit.json` 与出稿结果的 `structure` 字段。
+- **广东模拟卷**：可选 `"show_source":true` 在学生版题下显示出处，默认关闭。冻结时保存出处，按锁重导出时沿用快照。`single_choice` 放 7 道单选 ID，`multiple_choice` 放 3 道多选 ID，`non_choice` 放 5 道实验、计算或填空对象（总分 54 分，默认 `7/9/10/13/15` 分，可通过 `points` 调整，也可用 `kind`、`number` 与 `answer_space_cm` 指定卷头和留白）。仅 `--gd-mock` 依据 [config/paper_structure.json](../config/paper_structure.json) 校验非选择题槽位（第 11、12 题为实验题，第 13–15 题为计算题且第 13 题模块在热学／光学／振动间随机轮换，不提供指定入口）、三层池化配比与单模块护栏（`P17` 实验题按锁中 `scope_snapshot` 所考学科计入对应模块），全部只告警不阻断并写入 `layout_audit.json` 与出稿结果的 `structure` 字段。
 - **专题教案**：包含年级、时长、时间轴、基础要点、分模块课堂题（标注必讲/机动与教学提示）和课后作业；基础要点中的公式使用成对 `$...$`。
 - 两者均会校验卷单结构并冻结素材，输出双版 Word、PDF 和审计。广东模拟卷严格按题族去重，教案允许同题族的不同 ID 并报告复用，重复 ID 不放行。教案至少一个模块、每个教学单元至少一道题，题目数量和口诀按教学需要安排。计算题可通过 `answer_space_cm` 设置作答留白。省略 `--output-dir` 时默认输出到卷单或锁所在目录。`--gd-mock` 每次从主库核验固定题型和当前画像。专题教案可省略学生做通用草稿，也可带 `--student`、已授范围和可选的 `--number` 冻结。复用普通选题锁做教案时，同时传入题目与顺序一致的 `--spec` 以提供教案结构。
 
@@ -239,7 +260,7 @@ RUN=shards/family_v2/run_001
 
 - 每条事实的 `evidence` 取原话中的连续片段。已采用包按 `pack_number` 和整题 `ordinal` 定位，外部卷须明确给出 `paper_number` 与 `question_id`。进度条目使用 `topic`、`status`（`taught` 或 `not_taught`）和 `evidence`，补录可加 `since`。有歧义时只问影响入账的具体缺项；未知进度留空，错因或辅助情况未知时用 `unknown`。
 - 校验失败时保留原话，可修正 JSON 重试。同一事件重试相同事实返回 `already_applied`；已入账事件的事实确实记错时走更正。提示、讲解或重做后的表现用新的普通 `note` 和 `observations` 记录，保留原独立成绩。
-- `mastery` 按可信的主考点关联展示作答表现与薄弱线索，主统计只用独立作答。辅助和未知情况分别展示，无分数的 `partial` 仅统计部分完成次数。同组同题取最近可评分成绩，每题等权计算平均得分率。独立可评分题不足三道时标为样本不足。`weakness --recommend` 从独立证据形成选题条件，按明确已授范围、历史和当前画像推荐，出包仍走卷单检查与冻结流程。旧题缺当前画像时，历史事实仍可查询。
+- `mastery` 按可信的主考点关联展示作答表现与薄弱线索，主统计只用独立作答。辅助和未知情况分别展示，无分数的 `partial` 仅统计部分完成次数。同组同题取最近可评分成绩，每题等权计算平均得分率。独立可评分题不足三道时标为样本不足。`weakness --recommend` 只用独立作答生成成绩相关的选题条件。按得分率从低到高推荐，得分率相同时优先样本较多的考点，未给分的部分完成记录排在有分数的考点之后。样本不足三道仍可用于推荐并标明样本不足。选题时检查明确已授范围、历史和当前画像，出包仍走卷单检查与冻结流程。旧题缺当前画像时，历史事实仍可查询。
 - `show` 省略 `--student` 时列出全部有记录的学生。`note` 和 `record` 使用已建档的规范姓名或已登记的精确别名。`record` 接受明确的卷号和题 ID，也支持 `--file results.json`（对象或数组）、`--file results.jsonl` 或 `--csv results.csv`（UTF-8 字段名）。批量必填 `student,paper_number,question_id,status`，可选 `score,max_score,error_reason,reviewed,assistance,error_type`。省略 `reviewed` 保留已有订正状态。重录不同事实须走更正。
 
 ### 错题照

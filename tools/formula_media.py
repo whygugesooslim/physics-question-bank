@@ -7,6 +7,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import warnings
 
 from PIL import Image, ImageChops
 from pdf_io import open_pdf_render, render_page_image
@@ -109,8 +110,28 @@ def rasterize(preview_pdf):
             page.close()
 
 
+def conversion_batches(command, paths, limit=30000):
+    """Keep the quoted command line below Windows' UTF-16 limit, including spaces."""
+    def units(args):
+        return len(subprocess.list2cmdline(args).encode('utf-16-le')) // 2
+
+    base = units(command) + 1  # trailing NUL
+    used, batch = base, []
+    for path in paths:
+        cost = units([path]) + 1
+        if base + cost > limit:
+            raise ValueError('单个公式文件路径过长，请缩短项目目录名')
+        if used + cost > limit:
+            yield batch
+            used, batch = base, []
+        batch.append(path)
+        used += cost
+    if batch:
+        yield batch
+
+
 def vector_previews(media, soffice=None):
-    """Convert one DOCX's unique metafiles through an isolated Draw invocation."""
+    """Convert one DOCX's unique metafiles in an isolated Draw profile."""
     if not media:
         return {}
     cache = ROOT / 'shards/.formula-preview-cache-v2'
@@ -141,14 +162,19 @@ def vector_previews(media, soffice=None):
             path = work / (key + ext)
             path.write_bytes(raw)
             files.append(str(path))
-        try:
-            with office_environment(work) as env:
-                subprocess.run([command, f'-env:UserInstallation={(work/"profile").as_uri()}',
-                                '--headless', '--convert-to', 'pdf:draw_pdf_Export',
-                                '--outdir', str(target), *files], env=env, capture_output=True,
-                               timeout=max(90, 2*len(files)), check=False)
-        except (OSError, subprocess.TimeoutExpired):
-            return output
+        prefix = [command, f'-env:UserInstallation={(work/"profile").as_uri()}',
+                  '--headless', '--convert-to', 'pdf:draw_pdf_Export', '--outdir', str(target)]
+        errors = []
+        with office_environment(work) as env:
+            for batch in conversion_batches(prefix, files):
+                try:
+                    result = subprocess.run([*prefix, *batch], env=env, capture_output=True,
+                                            timeout=max(90, 2*len(batch)), check=False)
+                    if result.returncode:
+                        errors.append(f'LibreOffice 返回 {result.returncode}')
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    errors.append(f'{type(exc).__name__}（本批 {len(batch)} 个文件）')
+        converted = 0
         for key, (_, _, names) in missing.items():
             pdf = target / (key + '.pdf')
             if not pdf.is_file():
@@ -162,6 +188,10 @@ def vector_previews(media, soffice=None):
                 tmp.write_bytes(png)
                 os.replace(tmp, cache / tmp.name)
                 output.update((name, png) for name in names)
+                converted += 1
+        if errors or converted < len(missing):
+            reason = '。'.join(dict.fromkeys(errors)) or '未生成有效的预览图片'
+            warnings.warn(f'公式预览转换成功 {converted}/{len(missing)}。{reason}', RuntimeWarning)
     return output
 
 

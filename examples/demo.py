@@ -1,58 +1,74 @@
-"""用四道自编题演示进度筛选和同类题去重。仅使用内存数据库。"""
+"""用内置高考真题演示按进度选题、合并检索结果，以及可选的双版导出。"""
+import argparse
 from contextlib import closing
-from hashlib import sha256
 import json
 from pathlib import Path
-import sqlite3
+import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from init_db import SCHEMA, config
-from profile_rules import V2, level_v2
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from init_db import SAMPLE_ROOT, connect
+from profile_rules import get_active_rubric_version
 from query_bank import resolve_query_spec, select_candidates
 
-# 题族、板块、题干、解题要点、答案。前两道题考查同一种解法。
-QUESTIONS = [
-    ('速度变化', 'P1', '小车沿直线匀加速，4 s 内速度从 2 m/s 增至 10 m/s，求加速度。',
-     '用末速度减初速度，再除以时间。', '2 m/s²'),
-    ('速度变化', 'P1', '列车沿直线匀加速，5 s 内速度从 8 m/s 增至 23 m/s，求加速度。',
-     '将速度的增加量除以所用时间。', '3 m/s²'),
-    ('位移', 'P1', '小球从静止开始沿直线匀加速，3 s 后速度为 6 m/s，求这段时间的位移大小。',
-     '用初、末速度的平均值乘时间。', '9 m'),
-    ('动力学', 'P3', '质量为 2 kg 的滑块受到 8 N 的恒定合力，求加速度大小。',
-     '由牛顿第二定律将合力除以质量。', '4 m/s²'),
-]
+SEARCHES = ('嫦娥六号绕月飞行，求卫星的轨道周期和速度', '卫星绕行星做圆周运动，比较轨道半径、速度与周期')
+
+
+def select(db):
+    year, count = db.execute('SELECT max(year),count(DISTINCT question_id) FROM question_sources').fetchone()
+    version = get_active_rubric_version(db)
+
+    def search(**filters):
+        spec = resolve_query_spec(dict(year=year, topic='P5', level='L2-L3', **filters),
+                                  conn=db, rubric_version=version)
+        return select_candidates(db, spec)
+
+    print(f'内置 {year} 年高考物理真题，共 {count} 题。')
+    before = search()
+    after = search(up_to='P5')
+    print(f"按年份、板块和难度筛选，{year} 年 P5 万有引力与宇宙航行 L2–L3 共 {before['total']} 题。")
+    print(f"只学到 P5 时，排除 {after['scope_summary']['out_of_scope']} 道还需后续章节的题，"
+          f"可选 {after['total']} 题。")
+    # 每次检索都用正式查询的题族过滤。合并两个列表时，优先保留首次命中的题。
+    selected = {}
+    hits = 0
+    for description in SEARCHES:
+        result = search(up_to='P5', semantic=description, limit=3)
+        items = result['items'][:result['semantic_matches']]
+        print(f'\n检索“{description}”')
+        for item in items:
+            source = item['matched_sources'][0]
+            label = f"{source['region']} · {source['source_question_no']}"
+            stem = ' '.join(item['stem_text'].split())
+            print(f"  {label}  {item['question_type']} {item['overall_level']}  {stem[:50]}"
+                  + ('…' if len(stem) > 50 else ''))
+            selected.setdefault(item['family_id'], item['id'])
+            hits += 1
+    print(f'\n两次检索共选出 {hits} 条结果，按题族合并后保留 {len(selected)} 道题。')
+    return list(selected.values())
 
 
 def main():
-    topics = {item['code']: item['name'] for item in config()['topics']}
-    with closing(sqlite3.connect(':memory:')) as db:
-        db.executescript(SCHEMA)
-        for number, (family, topic, stem, move, answer) in enumerate(QUESTIONS, 1):
-            ident = f'Q{number:024x}'
-            db.execute("""
-                INSERT INTO questions(id,family_id,content_hash,topic_code,topic_name,
-                    question_type,stem_text,has_images,has_solution,solution_source,card_relpath,status)
-                VALUES(?,?,?,?,?,'计算',?,0,1,'official','','ready')
-            """, (ident, family, sha256(stem.encode()).hexdigest(), topic, topics[topic], stem))
-            db.execute("""
-                INSERT INTO question_concept_scopes(question_id,scope_status,required_topics_json)
-                VALUES(?,'complete',?)
-            """, (ident, json.dumps([topic])))
-            scores = (1, 1, 0, 1, 1)
-            db.execute("""
-                INSERT INTO question_profiles(question_id,rubric_version,info,insight,integration,
-                    reasoning_load,math_load,context_role,facts,key_move,after_hint,skill_tags_json,
-                    derived_tags_json,overall_level,review_status)
-                VALUES(?,?,?,?,?,?,?,'none',?,?,?,'[]','[]',?,'draft')
-            """, (ident, V2, *scores, stem, move, f'核对结果为 {answer}。', level_v2(*scores)))
-
-        spec = resolve_query_spec({'allowed_topics': ['P1']}, conn=db, rubric_version=V2)
-        eligible = select_candidates(db, spec, choose_family_representative=False)
-        selected = select_candidates(db, spec)
-        print(f"共 {len(QUESTIONS)} 题，已学直线运动可选 {eligible['total']} 题，同题族去重后 {selected['total']} 题。")
-        for n, item in enumerate(selected['items'], 1):
-            print(f"{n}. {item['stem_text']}\n   {item['key_move']} {item['after_hint']}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--export', type=Path, metavar='目录', help='将选中的题导出为双版 Word 和 PDF')
+    args = parser.parse_args()
+    with closing(connect(readonly=True, root=SAMPLE_ROOT)) as db:
+        db.execute('BEGIN')
+        ids = select(db)
+    if args.export:
+        if not ids:
+            parser.error('本年度没有符合条件的题目，请调整示例条件')
+        cmd = [sys.executable, str(ROOT / 'tools/build_exam.py'), '--sample', '--ids', *ids,
+               '--up-to', 'P5', '--theme', '万有引力与宇宙航行', '--number', '01',
+               '--output-dir', str(args.export)]
+        result = subprocess.run(cmd, stdout=subprocess.PIPE)
+        if result.returncode:
+            parser.exit(result.returncode, '导出失败，请检查依赖、LibreOffice 和输出目录。\n')
+        report = json.loads(result.stdout)
+        print(f"学生版和答案版的 Word、PDF 已导出到 {report['output']}")
+        for warning in report['warnings']:
+            print(warning)
 
 
 if __name__ == '__main__':

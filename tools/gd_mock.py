@@ -20,10 +20,13 @@ NON_CHOICE = {'实验', '计算', '填空'}
 
 def load_spec(path):
     raw = json.loads(path.read_text(encoding='utf-8'))
-    keys = {'title', 'subtitle', 'single_choice', 'multiple_choice', 'non_choice', 'kind', 'number'}
+    keys = {'title', 'subtitle', 'single_choice', 'multiple_choice', 'non_choice', 'kind', 'number', 'show_source'}
     if not isinstance(raw, dict) or raw.keys() - keys:
         raise ValueError('卷单须为对象，仅支持 title、subtitle、single_choice、multiple_choice、'
-                         'non_choice、kind、number')
+                         'non_choice、kind、number、show_source')
+    show_source = raw.get('show_source', False)
+    if type(show_source) is not bool:
+        raise ValueError('show_source 须为布尔值')
     title = raw.get('title', '广东高考物理模拟卷')
     subtitle = raw.get('subtitle', '物理')
     if any(not isinstance(value,str) or not value.strip() or len(value.splitlines()) != 1
@@ -68,7 +71,7 @@ def load_spec(path):
     if total != 54:
         raise ValueError(f'非选择题分值合计为 {total} 分，须为 54 分')
     return dict(title=title.strip(), subtitle=subtitle.strip(), kind=kind.strip(),
-                number=pack_number, ids=ids, points=points, spaces=spaces)
+                number=pack_number, ids=ids, points=points, spaces=spaces, show_source=show_source)
 
 
 def check_types(items):

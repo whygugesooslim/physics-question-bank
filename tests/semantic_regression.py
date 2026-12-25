@@ -10,8 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT/'tools'))
+from _test_setup import ROOT
 from build_concepts import read_vocab, sync_vocab
 from build_semantic_index import bigrams, fts5_available
 from init_db import BANK_META, SCHEMA
@@ -128,6 +127,17 @@ def test_queries(root, force):
         return json.loads(result.stdout)
 
     assert query('动量')['items'][0]['id'] == IDS['momentum']
+    # A positive shortlist must preserve all ties, counts and zero-score fallback rows.
+    from query_bank import semantic_candidates
+    pool = {str(i): 1.0 for i in range(40)}
+    assert set(semantic_candidates(dict(pool, absent=0.0), 1)) == set(pool)
+    assert not semantic_candidates(pool, 41)
+    for args in ((), ('--unique-family',), ('--offset', '1'), ('--topic', 'P2'), ('--up-to', 'P6')):
+        expected = query('木板', *args, limit=1)
+        plain = cli(root, 'query_bank', '--semantic', '木板', '--limit', '1', *args, force=force)
+        assert f"共命中 {expected['total']} 题" in plain.stdout.decode()
+        compact = cli(root, 'query_bank', '--semantic', '木板', '--limit', '1', '--json', *args, force=force)
+        assert json.loads(compact.stdout) == expected['items']
     assert query('电场')['items'][0]['id'] == IDS['electric']
     assert query('木板')['items'][0]['id'] in {IDS[name] for name in IDS if name.startswith('board')}
     assert query('惯性')['items'][0]['id'] == IDS['alias']
@@ -187,6 +197,16 @@ def main():
         test_queries(root, force=False)
         test_queries(root, force=True)
 
+        # Upgrade only the disposable database. A normal index build stays read-only.
+        upgraded = json.loads(cli(root, 'build_semantic_index', '--enable-revision').stdout)
+        revision = upgraded['corpus_revision']
+        assert revision and upgraded['rubric_version'] == '4d-v1'
+        with closing(sqlite3.connect(db_path)) as db:
+            token = lambda: db.execute("SELECT value FROM bank_meta WHERE key='corpus_revision'").fetchone()[0]
+            db.execute("UPDATE questions SET stem_text='回滚测试'")
+            assert token() != revision
+            db.rollback()
+            assert token() == revision
         # Student records share the same SQLite file and do not alter the corpus.
         query = ('--semantic', '碰撞', '--json', '--with-meta')
         unchanged = cli(root, 'query_bank', *query)

@@ -2,19 +2,17 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import random
 import re
-import shutil
-import signal
 import subprocess
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
+from annotation_cli import ENGINES, Seat, invoke, jury_seats, model_name, seat_arg
 from build_concepts import read_vocab
 from card_store import atomic_json
 from init_db import ROOT, config, json_line
@@ -28,101 +26,9 @@ TASK_FIELDS = {'question_id', 'input_hash', 'vocab_version', 'topic_code', 'ques
 ROLE_ORDER = ('primary', 'secondary', 'prereq')
 SCOPE = re.compile(r'whole|[A-Z](?:,[A-Z])*|[1-9]\d*(?:,[1-9]\d*)*')
 OPTION = re.compile(r'(?m)^[A-E]\. ')
-ANSWER_SCHEMA = json.dumps({'type': 'object', 'properties': {'answer': {'type': 'string'}},
-                            'required': ['answer'], 'additionalProperties': False})
 FRAMES = ('逐项列出独立考查点，再核对原解和必需章节。',
           '先按原解重建各问的关键物理关系，再独立核查每个选项或小问是否遗漏。',
           '从课程范围反查必需章节，再逐个判定核心考点和借用工具。')
-
-
-@dataclass(frozen=True)
-class Seat:
-    engine: str
-    model: str
-
-    @property
-    def label(self):
-        return f'{self.engine}:{self.model}'
-
-
-DEFAULT_SEATS = (Seat('codex', 'gpt-6.2-sol'), Seat('agy', 'gemini-4-hydrogen-high'),
-                 Seat('codex', 'gpt-6.1-terra'))
-DEFAULT_JUDGE = Seat('codex', 'gpt-6.2-astra')
-ALTERNATES = (Seat('codebuddy', 'deepseek-v4.1-flash'), Seat('codebuddy', 'glm-5.3-flash'),
-              Seat('codebuddy', 'kimi-k3.1-pro'), Seat('codebuddy', 'hy4std'),
-              Seat('agy', 'gemini-4-neon-high'), Seat('agy', 'gemini-4-carbon-high'))
-
-
-def executable(engine):
-    locations = {
-        'codebuddy': [Path.home()/'.local/share/tencent-codebuddy-cli/node_modules/.bin/codebuddy'],
-        'agy': [Path.home()/'.local/bin/agy'],
-        'codex': [Path('/Applications/Codex.app/Contents/MacOS/codex'),
-                  Path('/Applications/Codex.app/Contents/Resources/codex'),
-                  Path('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex')],
-    }
-    for path in [*locations[engine], shutil.which(engine)]:
-        if path and Path(path).is_file() and os.access(path, os.X_OK):
-            return str(path)
-    if engine == 'codex':
-        for path in Path('/Applications/Codex.app/Contents').rglob('codex'):
-            if path.is_file() and os.access(path, os.X_OK):
-                return str(path)
-    raise FileNotFoundError(f'找不到 {engine} CLI')
-
-
-def invoke(seat, prompt, timeout):
-    binary = executable(seat.engine)
-    env = dict(os.environ)
-    if seat.engine == 'codebuddy':
-        env['CODEBUDDY_INTERNET_ENVIRONMENT'] = 'internal'
-        argv = [binary, '-p', '--model', seat.model, '--output-format', 'json', '--no-session-persistence',
-                '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']
-        data = prompt + '\n'
-    elif seat.engine == 'agy':
-        argv = [binary, '--model', seat.model, '--sandbox', '--disable-slash-commands', '--input-format',
-                'stream-json', '--output-format', 'stream-json', '--print-timeout', '0s', '--json-schema',
-                ANSWER_SCHEMA, '--settings', '{"permissions":{"deny":["*"]}}']
-        data = json_line({'event': 'user', 'message': {'content': prompt}}) + '\n'
-    else:
-        argv = [binary, 'exec', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--sandbox',
-                'read-only', '--json', '-m', seat.model, '-c', 'model_reasoning_effort="low"', '-']
-        data = prompt
-    with TemporaryDirectory(prefix='concept-cli-') as folder, subprocess.Popen(
-        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
-        cwd=folder, env=env, start_new_session=os.name == 'posix',
-    ) as process:
-        try:
-            stdout, stderr = process.communicate(data, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            if os.name == 'posix':
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            else:
-                process.kill()
-            process.communicate()
-            raise
-    if process.returncode or not stdout.strip():
-        if '401' in stderr or 'Authentication required' in stderr:
-            raise ValueError('401 认证失败')
-        raise ValueError(f'CLI 退出码 {process.returncode}，{stderr.strip()[-220:] or "无正文"}')
-    if seat.engine == 'codebuddy':
-        event = json.loads(stdout)
-        if event.get('is_error') or event.get('subtype') != 'success':
-            raise ValueError(f'CodeBuddy 无成功终态：{event.get("subtype")}')
-        return event['result']
-    events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
-    if seat.engine == 'agy':
-        final = next((event['result'] for event in reversed(events) if event.get('event') == 'result'), {})
-        if final.get('status') != 'SUCCESS':
-            raise ValueError(f'Antigravity 无成功终态：{final.get("status")}')
-        return final['structured_output']['answer']
-    if not any(event.get('type') == 'turn.completed' for event in events):
-        raise ValueError('Codex 无成功终态')
-    return next((event['item']['text'] for event in reversed(events) if event.get('type') == 'item.completed'
-                 and event['item'].get('type') == 'agent_message'), '')
 
 
 def json_records(path):
@@ -270,22 +176,9 @@ def consensus(votes, topics, judge=None):
                 vocab_gap=gaps, scope_status=status, confidence='consensus')
 
 
-def ballot_attempts(seat, peers, slot):
-    # The first three calls use the frozen packet. Diversify retries when an endpoint is unavailable.
-    alternatives = [candidate for candidate in (*DEFAULT_SEATS, DEFAULT_JUDGE)
-                    if candidate not in peers and candidate != seat]
-    if not alternatives:
-        alternatives = [candidate for candidate in ALTERNATES if candidate not in peers and candidate != seat]
-    alternatives.sort(key=lambda candidate: candidate.engine == seat.engine)
-    if alternatives:
-        fallback = alternatives[(slot-1) % len(alternatives)]
-        second = alternatives[slot % len(alternatives)]
-        return [(seat, 0), (fallback, slot), (second, slot+3)]
-    return [(seat, 0), (seat, slot), (seat, slot+3)]
-
-
 def jury_batch(pool, runner, batch, seats, judge):
-    futures = [pool.submit(runner.attempts, batch, ballot_attempts(seat, seats, index), f'seat_{index}')
+    futures = [pool.submit(runner.attempts, batch, [(seat, k) for k in (0, index, index+3)],
+                           f'seat_{index}')
                for index, seat in enumerate(seats, 1)]
     runs = [future.result() for future in futures]
     log = [entry for _, entries in runs for entry in entries]
@@ -399,13 +292,6 @@ def run_batch_jobs(args, runner, tasks, seats, judge):
                 agreement=rates, output=str(output), report=str(report_path), retry_out=str(retry))
 
 
-def seat_arg(text):
-    engine, _, model = text.partition(':')
-    if engine not in ('codebuddy', 'agy', 'codex') or not model:
-        raise argparse.ArgumentTypeError('席位格式为 codebuddy:模型、agy:模型或 codex:模型')
-    return Seat(engine, model)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest='mode', required=True)
@@ -420,11 +306,11 @@ def main():
         mode.add_argument('--workers', type=int, default=4)
         mode.add_argument('--timeout', type=float, default=90)
         if name == 'annotate':
-            mode.add_argument('--engine', choices=('codebuddy', 'agy', 'codex'), required=True)
-            mode.add_argument('--model', required=True)
+            mode.add_argument('--engine', choices=ENGINES, required=True)
+            mode.add_argument('--model', type=model_name, required=True)
         else:
-            mode.add_argument('--seat', type=seat_arg, action='append')
-            mode.add_argument('--judge', type=seat_arg, default=DEFAULT_JUDGE)
+            mode.add_argument('--seat', type=seat_arg, action='append', help='评审席，共三席，可在本机配置默认值')
+            mode.add_argument('--judge', type=seat_arg, help='裁决席，可在本机配置默认值')
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.retry_out = (args.retry_out or args.output.with_suffix('.retry.jsonl')).resolve()
@@ -434,9 +320,13 @@ def main():
         parser.error('输出、报告、重试文件和输入路径须分别指定')
     if min(args.batch_size, args.workers, args.timeout) <= 0:
         parser.error('批量大小、并发数和超时须为正数')
-    seats = (Seat(args.engine, args.model),) if args.mode == 'annotate' else (args.seat or DEFAULT_SEATS)
-    if args.mode == 'jury' and len(seats) != 3:
-        parser.error('jury 需指定恰好三个 --seat')
+    try:
+        if args.mode == 'annotate':
+            seats, judge = [Seat(args.engine, args.model)], None
+        else:
+            seats, judge = jury_seats(args.seat, args.judge)
+    except (OSError, ValueError, argparse.ArgumentTypeError) as exc:
+        parser.error(str(exc))
     try:
         vocab, _ = read_vocab()
         tasks = {}
@@ -451,7 +341,7 @@ def main():
                     raise ValueError(f'输入包含冲突任务：{ident}')
                 tasks[ident] = row
         runner = BatchRunner(args.prompt.read_text(encoding='utf-8'), vocab, config()['topics'], args.timeout)
-        result = run_batch_jobs(args, runner, tasks, seats, getattr(args, 'judge', None))
+        result = run_batch_jobs(args, runner, tasks, seats, judge)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f'{exc}\n')
     print(json.dumps(result, ensure_ascii=False, indent=2))

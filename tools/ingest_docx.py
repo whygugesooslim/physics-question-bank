@@ -71,10 +71,6 @@ FAMILY_GENERIC = re.compile(r'(?:如图(?:[甲乙丙丁\d]+)?(?:所示)?|读图(
                             r'请选择(?:正确|错误)(?:答案|选项)|(?:单项|多项)?选择题|题干(?:缺失|待补))')
 FAMILY_FIGURE = re.compile(r'如图|读图|(?:见|参见)(?:下图|附图|题图|图)|下图|图[甲乙丙丁\d]*所示')
 UNVERIFIED_BODY = {'未适配图形或外链图', 'PDF 公式与图表转写待核'}
-PILOT_BADGES = {
-    '专题七  动量守恒定律.docx': {'image12.jpeg':2,'image25.jpeg':5,'image5.jpeg':4,'image8.jpeg':3},
-    '专题八 机械振动与机械波.docx': {'image16.jpeg':1,'image2.jpeg':2,'image4.jpeg':3},
-}
 IMAGE_TYPES = {'.png','.jpg','.jpeg','.gif','.bmp','.tif','.tiff'}
 
 
@@ -803,11 +799,19 @@ def book_header(runs):
                 year=year, region=region, multi=multi, offset=offset, star=star_match[0] if star_match else None)
 
 
+def source_rules(filename):
+    """Optional local corrections for a known edition, keyed by its exact filename."""
+    path = ROOT / 'config/docx_local.json'
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding='utf-8')).get(Path(filename).name, {})
+
+
 def body_packets(path, convert_vectors=True, *, soffice=None):
     """Read the original order and rank, leaving formula fidelity to the media adapter."""
     packets=[]
     with ZipFile(path) as z:
-        reader=Source(z,PILOT_BADGES.get(path.name,{}),convert_vectors,soffice)
+        reader=Source(z,source_rules(path).get('badges', {}),convert_vectors,soffice)
         for position,node in enumerate(xml(z.read('word/document.xml')).find('w:body',NS),1):
             reader.badge_star=None
             reader.issues.clear()
@@ -837,6 +841,7 @@ def parse_packets(packets, pool, topic, source_file, per_number, *, supplement=N
     bucket='question'
     saw_section=False
     in_appendix=False
+    correction = source_rules(source_file).get('delayed_solution')
     stats=dict(file=source_file, recognized=0, noise_blocks=0, unassigned_content_blocks=0,
                unmapped_topic_questions=[], appendix_blocks=0, paired_answers=0)
 
@@ -918,12 +923,11 @@ def parse_packets(packets, pool, topic, source_file, per_number, *, supplement=N
         if current is None:
             stats['unassigned_content_blocks']+=bool(plain)
             continue
-        # The early electrostatics book prints Fujian Q10's explanation after Hainan Q12.
-        if (pool=='05' and Path(source_file).name=='十年高考分类-专题9-静电场.docx'
-                and plain.startswith('解析 电场线越密') and raw_items):
+        if (correction and pool == correction['pool'] and raw_items and correction['prefix']
+                and plain.startswith(correction['prefix'])):
             previous=raw_items[-1]
-            if ((previous['year'],previous['region'],previous['source_no'])==(2023,'福建','10')
-                    and (current['year'],current['region'],current['source_no'])==(2023,'海南','12')
+            if ([previous['year'], previous['region'], previous['source_no']] == correction['previous']
+                    and [current['year'], current['region'], current['source_no']] == correction['current']
                     and not previous['solution'] and current['solution']):
                 previous['issues'].extend(packet['issues'])
                 inline_markup(previous,'answer',runs)

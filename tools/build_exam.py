@@ -25,13 +25,14 @@ from pdf_io import PdfError, pdf_page_count
 from PIL import Image
 from lxml import etree
 
-from init_db import ROOT, connect, json_line, office_command, office_environment
+from init_db import ROOT, SAMPLE_ROOT, connect, json_line, office_command, office_environment
 from card_store import card_directory, provenance, read_card
 from check_pack import build_pack, freeze_manual
 from gd_mock import PAPER_TOTAL, SECTIONS, check_types, load_spec
 from layout import (LayoutError, check_answer_space, check_header, header_directory, layout,
                     practice_number, resolve_spaces)
-from omml import CHINESE_FONT, MATH_FONT, SERIF_FONT, add_rich
+from omml import add_rich
+from layout import font as layout_font
 from pack_lock import PackError, read_json, validated_snapshot
 from paper_structure import check_paper
 from profile_rules import ProfileError, get_active_rubric_version, get_whole_profiles, validate_whole_profile
@@ -59,22 +60,24 @@ def configure(doc, title, edition, subtitle=None):
     if math is not None:
         font = math.find(qn('m:mathFont'))
         if font is not None:
-            font.set(qn('m:val'), MATH_FONT)
+            font.set(qn('m:val'), layout_font('math'))
     section = doc.sections[0]
     section.page_width,section.page_height = Cm(page['width_cm']),Cm(page['height_cm'])
-    section.top_margin = section.bottom_margin = Cm(page['margin_top_cm'])
+    section.top_margin = Cm(page['margin_top_cm'])
+    section.bottom_margin = Cm(page['margin_bottom_cm'])
     section.footer_distance = Cm(page['footer_distance_cm'])
-    section.left_margin = section.right_margin = Cm(page['margin_left_cm'])
+    section.left_margin = Cm(page['margin_left_cm'])
+    section.right_margin = Cm(page['margin_right_cm'])
     for name in ('Normal','Title','Heading 2','Footer'):
         style = doc.styles[name]
-        style.font.name = SERIF_FONT
+        style.font.name = layout_font('latin')
         style.font.size = Pt(sizes['body'])
         style.font.color.rgb = RGBColor(0,0,0)
         properties = style.element.get_or_add_rPr()
         fonts = properties.get_or_add_rFonts()
         for key in ('asciiTheme','hAnsiTheme','eastAsiaTheme','cstheme'):
             fonts.attrib.pop(qn('w:'+key),None)
-        fonts.set(qn('w:eastAsia'),CHINESE_FONT)
+        fonts.set(qn('w:eastAsia'),layout_font('chinese'))
         lang = OxmlElement('w:lang')
         lang.set(qn('w:eastAsia'),'zh-CN')
         properties.append(lang)
@@ -113,6 +116,7 @@ def fit_image(shape, height):
 def render_math(xml):
     """Normalize the base size of native math; retain its operator and script tree."""
     limit = int(round(layout()['sizes_pt']['inline_math']*2))
+    face = layout_font('math')
     node = parse_xml(xml)
     for formula in node.iter(qn('m:oMath')):
         for run in formula.iter(qn('m:r')):
@@ -120,6 +124,13 @@ def render_math(xml):
             if props is None:
                 props = OxmlElement('w:rPr')
                 run.insert(1 if run.find(qn('m:rPr')) is not None else 0, props)
+            # Previously stored OMML often names a font from the machine that ingested it.
+            fonts = props.find(qn('w:rFonts'))
+            if fonts is not None:
+                for key in ('asciiTheme', 'hAnsiTheme'):
+                    fonts.attrib.pop(qn('w:' + key), None)
+                for key in ('ascii', 'hAnsi'):
+                    fonts.set(qn('w:' + key), face)
             size = props.find(qn('w:sz'))
             if size is None:
                 size = OxmlElement('w:sz')
@@ -179,7 +190,7 @@ def prepare_pdf_sources(word, stage, editions):
                 p = Paragraph(node.getparent(),doc)
                 for (italic,bold),text in parts:
                     run = p.add_run(text)
-                    run.font.name = SERIF_FONT
+                    run.font.name = layout_font('latin')
                     run.font.size = Pt(sizes['body'])
                     run.italic,run.bold = italic,bold
                     node.addprevious(run._r)
@@ -513,27 +524,8 @@ def short_source(source, max_chars=26):
     return ' · '.join(part for part in parts if part).replace('  ', ' ')
 
 
-def lookup_source(ident):
-    """Read the richest known attribution for a question from the bank."""
-    try:
-        with closing(connect(readonly=True)) as db:
-            row = db.execute('''SELECT source_file,source_question_no,year,region FROM question_sources
-                                WHERE question_id=? ORDER BY (year IS NULL), (region IS NULL),
-                                (source_file IS NULL) LIMIT 1''', (ident,)).fetchone()
-    except sqlite3.Error:
-        return None
-    return dict(row) if row else None
-
-
 def write_source(doc, card):
-    """Print a small attribution line under a question when its source is known."""
-    source = dict(card.get('source') or {})
-    if not source.get('year') or not source.get('region'):
-        found = lookup_source(card['id'])
-        if found:
-            for key, value in found.items():
-                if not source.get(key) and value:
-                    source[key] = value
+    source = card.get('source') or {}
     label = short_source(source)
     if not label:
         return
@@ -754,8 +746,8 @@ def selected_scope(args):
             if value is not None}
 
 
-def freeze_draft(ids, out, *, spaces=None, kind='刷题包', **options):
-    with closing(connect(readonly=True)) as db:
+def freeze_draft(ids, out, *, spaces=None, kind='刷题包', root=None, **options):
+    with closing(connect(readonly=True, root=root)) as db:
         db.execute('BEGIN')
         freeze_manual(db, ids, out, spaces=spaces, kind=kind, **options)
     return out / 'pack_lock.json'
@@ -887,6 +879,10 @@ def render_exam_lock(path, output, soffice, *, today=None):
         naming.extend(structure_warnings)
 
         def render(items, path, teacher, emitted):
+            if configuration.get('show_source') and not teacher:
+                sources = configuration.get('source_snapshot', {})
+                items = [(dict(card, source=sources.get(card['id']) or card.get('source')), folder)
+                         for card, folder in items]
             render_gd_mock(items, configuration['subtitle'], configuration['points'],
                            configuration['spaces'], path, teacher, emitted=emitted,
                            kind=configuration.get('kind','模拟卷'),
@@ -937,7 +933,8 @@ def render_exam_lock(path, output, soffice, *, today=None):
 def build_gd_mock(spec, output, soffice, *, today=None):
     paper = load_spec(spec)
     configuration = dict(template='gd-mock', subtitle=paper['subtitle'], kind=paper['kind'],
-                         number=paper['number'], points=paper['points'], spaces=paper['spaces'])
+                         number=paper['number'], points=paper['points'], spaces=paper['spaces'],
+                         show_source=paper['show_source'])
     with TemporaryDirectory(prefix='gd-mock-lock-') as temp:
         path = freeze_draft(paper['ids'], Path(temp) / 'pack', theme=paper['title'],
                             rendering=configuration, family_policy='strict')
@@ -975,6 +972,7 @@ def main():
     mode.add_argument('--gd-mock', type=Path, metavar='SPEC', help='广东模拟卷卷单 JSON，按主库冻结')
     mode.add_argument('--adopt', type=Path, metavar='PATH', help='正式采用已通过审计的工作目录或锁')
     ap.add_argument('--output-dir', type=Path, help='草稿工作目录')
+    ap.add_argument('--sample', action='store_true', help='从内置高考真题中手选 --ids，生成通用草稿')
     ap.add_argument('--student')
     ap.add_argument('--number')
     ap.add_argument('--theme', help='专题，2–12 字，写在卷头副标题')
@@ -985,6 +983,10 @@ def main():
     ap.add_argument('--no-record', action='store_true', help='兼容旧命令，渲染始终为只读草稿')
     ap.add_argument('--soffice', type=Path, help='LibreOffice 可执行文件路径')
     args = ap.parse_args()
+    if args.sample and (not args.ids or args.student is not None):
+        ap.error('--sample 仅适用于不带 --student 的手选题单 --ids')
+    if args.output_dir and args.output_dir.resolve().is_relative_to(SAMPLE_ROOT):
+        ap.error('请把草稿导出到示例库以外的目录')
     scope = selected_scope(args)
     history_policy = scope.pop('history_policy', None)
     if args.ids is None and (scope or args.answer_space
@@ -1024,6 +1026,7 @@ def main():
             spaces = parse_spaces(args.answer_space, len(args.ids))
             with TemporaryDirectory(prefix='exam-lock-') as temp:
                 path = freeze_draft(args.ids, Path(temp) / 'pack', spaces=spaces, kind=kind,
+                                    root=SAMPLE_ROOT if args.sample else None,
                                     theme=theme, student=student, pack_number=number, scope=scope)
                 result = render_exam_lock(path, out, args.soffice)
         print(json_line(result))

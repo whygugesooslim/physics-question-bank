@@ -1,7 +1,6 @@
 """Semantic and fail-closed tests for offline MathType conversion."""
 from hashlib import sha256
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -10,8 +9,7 @@ from docx import Document
 from docx.oxml import parse_xml
 from PIL import Image, ImageDraw
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT/'tools'))
+from _test_setup import ROOT
 from mathtype_omml import Fallback, MTEF, convert_bin, native_card_run, preview_conversion
 from ingest_docx import answer_fingerprint, card_identity, paragraph
 from build_exam import linear_pdf_runs, write_runs

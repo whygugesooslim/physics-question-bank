@@ -101,7 +101,7 @@
   "unbounded": ["experiment"],
   "task_form": {
     "experiment_keywords": ["实验", "测量", "探究", "验证", "测定", "描绘"],
-    "experiment_question_types": ["计算", "填空", "实验"]
+    "experiment_question_types": ["填空"]
   },
   "enforcement": "warn"
 }

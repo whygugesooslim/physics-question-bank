@@ -70,6 +70,9 @@ def _cached(path, stamp):
         value = aliases.get(name)
         if not isinstance(value, str) or not value.strip():
             raise StructureError(f'module_aliases.{name} 须为非空字符串')
+    types = raw['task_form'].get('experiment_question_types')
+    if not isinstance(types, list) or any(t not in ('填空', '计算') for t in types):
+        raise StructureError('task_form.experiment_question_types 仅支持填空、计算')
     words = raw['task_form'].get('experiment_keywords')
     if not isinstance(words, list) or not words or not all(isinstance(w, str) and w for w in words):
         raise StructureError('task_form.experiment_keywords 须为非空字符串数组')
@@ -86,9 +89,7 @@ def structure():
 
 
 def task_form(card):
-    """Use the published type, inferring the task only for ambiguous 填空 cards."""
-    if card['question_type'] != '填空':
-        return card['question_type']
+    """Infer experiment tasks only for the types explicitly enabled by the configuration."""
     config = structure()['task_form']
     if card['question_type'] not in config['experiment_question_types']:
         return card['question_type']
@@ -96,9 +97,14 @@ def task_form(card):
     blocks = list(card['stem'])
     for part in card['parts']:
         blocks.extend(part['blocks'])
-    text = ''.join(run.get('value', '') for block in blocks
-                   for run in block.get('runs', []) if run['kind'] == 'text')
-    return '实验' if any(word in text for word in words) else '计算'
+    for block in blocks:
+        paragraphs = (runs for row in block['rows'] for cell in row for runs in cell) if (
+            block.get('kind') == 'table') else (block.get('runs', ()),)
+        for runs in paragraphs:
+            text = ''.join(run.get('value', '') for run in runs if run['kind'] == 'text')
+            if any(word in text for word in words):
+                return '实验'
+    return '计算'
 
 
 def module_of(topic_code):

@@ -5,14 +5,12 @@ from hashlib import sha256
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from PIL import Image, PngImagePlugin
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
+import _test_setup  # Make sibling tools importable.
 
 import card_store
 import ingest_docx

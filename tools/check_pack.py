@@ -12,9 +12,9 @@ from uuid import uuid4
 
 from card_store import CARD_ID
 import history_migration
-from init_db import connect, used_questions
+from init_db import bank_root, connect, used_questions
 from layout import LayoutError, practice_number, resolve_spaces
-from pack_lock import PackError, canonical_json, digest, lock_digest, publish_lock, read_json, validated_snapshot
+from pack_lock import PackError, canonical_json, digest, lock_digest, publish_directory, publish_lock, read_json, validated_snapshot
 from profile_rules import VERSIONS, ProfileError, get_active_rubric_version, get_whole_profiles, validate_whole_profile
 import query_bank
 from student_events import StudentError
@@ -298,6 +298,20 @@ def _shortage(spec, coverage, history_families, assigned, candidates, reports):
 
 
 def _publish(conn, out, spec, version, selected, coverage, history_families, opened=False):
+    rendering = spec.get('rendering', {})
+    if rendering.get('template') == 'gd-mock' and rendering.get('show_source'):
+        # Keep the selected attribution in the hashed spec, including after a swap.
+        sources = {}
+        ids = [row['id'] for _, row in selected]
+        for ident, path, number, year, region in conn.execute("""
+                SELECT question_id, source_file, source_question_no, year, region
+                FROM question_sources WHERE question_id IN (SELECT value FROM json_each(?))
+                ORDER BY question_id, year IS NULL, region IS NULL, source_file IS NULL,
+                         year DESC, source_file, source_position, pool
+                """, (canonical_json(ids),)):
+            sources.setdefault(ident, dict(source_file=path, source_question_no=number,
+                                           year=year, region=region))
+        spec = dict(spec, rendering=dict(rendering, source_snapshot=sources))
     concept_ids = sorted({item['id'] for _, row in selected for item in row['concepts']
                           if item['dimension'] == 'concept'})
     topics = {}
@@ -317,7 +331,8 @@ def _publish(conn, out, spec, version, selected, coverage, history_families, ope
                      allowed_topics=spec['allowed_topics'], scope_mode=spec['scope_mode'])
         snapshots.append((group, row, scope))
     return publish_lock(out, spec, version, snapshots, coverage,
-                        family_reuse((row for _, row in selected), history_families, opened))
+                        family_reuse((row for _, row in selected), history_families, opened),
+                        root=bank_root(conn))
 
 
 def build_pack(conn, raw_spec, out):
@@ -502,7 +517,7 @@ def import_legacy(path, version, out):
             for (card, _), entry in zip(items, lock['ordered_items']):
                 if (card['family_id'] != entry['family_id'] or not card['answer'] or not card['solution']):
                     raise ValueError(f'存档题卡身份、答案或解析不完整：{card["id"]}')
-            stage.rename(out)
+            publish_directory(stage, out)
     except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
         if isinstance(exc, PackError) and exc.details['code'] == 'OUTPUT_EXISTS':
             raise

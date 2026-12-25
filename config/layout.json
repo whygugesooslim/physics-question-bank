@@ -15,7 +15,9 @@
     "latin": "Liberation Serif",
     "latin_fallback": "Times New Roman",
     "math": "DejaVu Math TeX Gyre",
-    "math_fallback": "Cambria Math"
+    "math_fallback": "Cambria Math",
+    "chinese_macos": "Songti SC",
+    "math_macos": "STIX Two Math"
   },
   "sizes_pt": {
     "body": 11.5,

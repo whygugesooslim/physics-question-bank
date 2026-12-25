@@ -9,17 +9,15 @@ import sys
 from pathlib import Path
 from xml.etree import ElementTree
 
-from profile_rules import DIMENSIONS, PROFILE_COLUMNS, V1, V2
+from profile_rules import DIMENSIONS, PROFILE_COLUMNS, V2
 
 ROOT = Path(__file__).resolve().parents[1]
+SAMPLE_ROOT = ROOT / 'examples' / 'gaokao_sample'
 DB = ROOT / 'db/physics_bank.sqlite3'
 PDF_CONFIG = ROOT / 'config/pdf_sources.json'
 if not PDF_CONFIG.exists():
     PDF_CONFIG = ROOT / 'config/pdf_sources.example.json'
 FONTS = ROOT / 'vendor/fonts'
-CHINESE_FONT = 'Noto Serif CJK SC' if (FONTS/'NotoSerifCJKsc-Regular.otf').is_file() else 'SimSun'
-SERIF_FONT = 'Liberation Serif' if (FONTS/'LiberationSerif-Regular.ttf').is_file() else 'Times New Roman'
-MATH_FONT = 'DejaVu Math TeX Gyre' if (FONTS/'DejaVuMathTeXGyre.ttf').is_file() else 'Cambria Math'
 
 
 def resolve_soffice(override=None):
@@ -60,12 +58,32 @@ def office_environment(work):
     fonts = list(FONTS.glob('*.ttf')) + list(FONTS.glob('*.otf'))
     env = dict(os.environ, TMPDIR=str(work), XDG_CACHE_HOME=str(work/'cache'),
                PYTHONDONTWRITEBYTECODE='1')
-    if not fonts:
-        # A source-only checkout can still use the previously installed application and fonts.
+    if not fonts and (sys.platform not in ('darwin', 'linux') or env.get('FONTCONFIG_FILE')):
         yield env
         return
-    tree = ElementTree.parse(ROOT/'config/fonts.conf')
-    tree.getroot().find('dir').text = str(FONTS.resolve())
+    if fonts:
+        tree = ElementTree.parse(ROOT/'config/fonts.conf')
+        tree.getroot().find('dir').text = str(FONTS.resolve())
+    elif sys.platform == 'linux':
+        # Keep the distribution's system directories, substitutions and caches.
+        system = Path('/etc/fonts/fonts.conf')
+        if not system.is_file():
+            yield env
+            return
+        tree = ElementTree.parse(ROOT/'config/fonts.conf')
+        tree.getroot().remove(tree.getroot().find('dir'))
+        ElementTree.SubElement(tree.getroot(), 'include').text = str(system)
+    else:
+        # Headless LibreOffice on macOS may see only its bundled Latin fonts.
+        # Keep the system font search and cache local to this conversion.
+        from layout import font
+        tree = ElementTree.ElementTree(ElementTree.fromstring(
+            '<fontconfig><cachedir/><alias><family>SimSun</family>'
+            '<prefer><family/></prefer></alias></fontconfig>'))
+        tree.getroot().find('alias/prefer/family').text = font('chinese')
+        for directory in (Path('/System/Library/Fonts'), Path('/Library/Fonts'), Path.home()/'Library/Fonts'):
+            if directory.is_dir():
+                ElementTree.SubElement(tree.getroot(), 'dir').text = str(directory)
     tree.getroot().find('cachedir').text = str(work/'font-cache')
     config_path = work/'fonts.conf'
     tree.write(config_path, encoding='utf-8', xml_declaration=True)
@@ -324,6 +342,12 @@ PACKS_TABLE = """CREATE TABLE IF NOT EXISTS packs (
 HISTORY_PACK_COLUMN = 'pack_id TEXT REFERENCES packs(pack_id)'
 
 _QUESTION_SCHEMA = QUESTIONS + """
+CREATE TABLE IF NOT EXISTS family_pixel_aliases (
+ fingerprint TEXT PRIMARY KEY, family_id TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS question_content_aliases (
+ content_hash TEXT PRIMARY KEY, question_id TEXT NOT NULL REFERENCES questions(id)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS question_family ON questions(family_id);
 CREATE INDEX IF NOT EXISTS question_filter ON questions(status, topic_code, question_type);
 CREATE TABLE IF NOT EXISTS question_parts (
@@ -400,8 +424,17 @@ def ensure_concept_tables(db):
         db.execute('RELEASE concept_tables')
 
 
-def connect(*, readonly=False):
-    target = DB.as_uri() + '?mode=ro' if readonly else DB
+def bank_root(db):
+    """Resolve card paths from the open bank, including during sample extraction."""
+    path = Path(db.execute('PRAGMA database_list').fetchone()[2])
+    return path.parent.parent if path.parent.name == 'db' else None
+
+
+def connect(*, readonly=False, root=None):
+    if root is not None and not readonly:
+        raise ValueError('独立题库仅支持只读连接')
+    path = DB if root is None else root / 'db' / DB.name
+    target = path.as_uri() + '?mode=ro' if readonly else path
     conn = sqlite3.connect(target, uri=readonly)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA busy_timeout=120000')
@@ -452,7 +485,7 @@ def migrate_questions(db):
         db.execute('PRAGMA foreign_keys=ON')
 
 
-def migrate_profile_schema(conn, *, initial_version=V1):
+def migrate_profile_schema(conn, *, initial_version=V2):
     """Upgrade the profile table and metadata without opening any cards."""
     conn.execute('BEGIN IMMEDIATE')
     try:
@@ -497,6 +530,42 @@ def migrate_profile_schema(conn, *, initial_version=V1):
     return needs_copy
 
 
+# Only indexed fields invalidate the search cache. A fresh token also distinguishes
+# two independently edited copies of the same bank, unlike a shared integer counter.
+CORPUS_COLUMNS = {
+    'questions': 'id,card_relpath,stem_text',
+    'question_profiles': 'question_id,part_id,rubric_version,overall_level,key_move,facts',
+    'question_concepts': 'question_id,concept_id',
+}
+CORPUS_TRIGGERS = {
+    f'corpus_v1_{table}_{action}': (table, 'UPDATE OF ' + columns if action == 'update' else action.upper())
+    for table, columns in CORPUS_COLUMNS.items() for action in ('insert', 'update', 'delete')
+}
+
+
+def corpus_revision(db):
+    installed = {r[0] for r in db.execute(
+        "SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'corpus_v1_*'")}
+    if not CORPUS_TRIGGERS.keys() <= installed:
+        return None
+    row = db.execute("SELECT value FROM bank_meta WHERE key='corpus_revision'").fetchone()
+    return row[0] if row else None
+
+
+def enable_corpus_revision(db):
+    if not db.in_transaction:
+        raise ValueError('安装语料更新触发器需要写事务')
+    if corpus_revision(db):
+        return
+    for name, (table, action) in CORPUS_TRIGGERS.items():
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS {name} AFTER {action} ON {table}
+            BEGIN
+              UPDATE bank_meta SET value=lower(hex(randomblob(16))) WHERE key='corpus_revision';
+            END""")
+    db.execute("""INSERT OR REPLACE INTO bank_meta(key,value)
+                  VALUES('corpus_revision',lower(hex(randomblob(16))))""")
+
+
 def initialize():
     from card_store import atomic_json, provenance, read_card
 
@@ -511,11 +580,12 @@ def initialize():
         connection.execute(QUESTIONS)
         migrate_questions(connection)
         connection.executescript(SCHEMA if fresh else _BANK_SCHEMA + CONCEPT_SCHEMA)
-        migrate_profile_schema(connection, initial_version=V2 if fresh else V1)
+        migrate_profile_schema(connection)
         connection.execute('BEGIN IMMEDIATE')
-        ensure_student_history_schema(connection)
+        ensure_student_schema(connection)
         ensure_pack_schema(connection)
         ensure_concept_tables(connection)
+        enable_corpus_revision(connection)
         for row in connection.execute('SELECT id,card_relpath,solution_source FROM questions'):
             card = read_card(row['id'], row['card_relpath'])
             actual = provenance(card)

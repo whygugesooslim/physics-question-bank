@@ -19,15 +19,30 @@
 
 ## 批量与合议
 
-先用现有生成入口冻结任务，或将 `TASKS` 指向已有任务 JSONL。`gold` 生成单个 `tasks.jsonl`；`pilot`、`p1`、`p2` 按波生成 `wave_001/tasks.jsonl` 等。生产全扫入口见 [README](usage.md#生产考点扫描与分波合库)。
+日常检索、组卷和学情统计都在本机运行。只有发起模型标注时，才会把所选题目的材料交给指定的命令行工具。下例用 `MODEL`、`MODEL_B`、`MODEL_C` 和 `JUDGE` 表示本机可用的模型名。单席标注只需 `MODEL`。合议时用三个 `--seat` 指定评审席，用 `--judge` 指定裁决席。席位格式为 `codex:模型名`、`agy:模型名` 或 `codebuddy:模型名`。
+
+工具默认从 `PATH` 查找。可用 `PHYSICS_CODEX_BIN`、`PHYSICS_AGY_BIN` 或 `PHYSICS_CODEBUDDY_BIN` 指定对应可执行文件的路径。每个席位只重试原定模型，连续失败的任务会写入重试文件。
+
+经常使用同一组模型时，可在本机 `config/annotation_local.json` 中保存默认值。`scan_model` 用于生产扫描，`seats` 和 `judge` 用于合议，命令行参数优先。该文件不纳入 Git，也不用填写密钥。
+
+```json
+{
+  "scan_model": "模型A",
+  "seats": ["codex:模型A", "agy:模型B", "codex:模型C"],
+  "judge": "codex:裁决模型"
+}
+```
+
+抽样时，`pilot` 和 `gold` 可重复传入 `--include-id 题号` 指定必选题。先用现有生成入口冻结任务，或将 `TASKS` 指向已有任务 JSONL。`gold` 生成单个 `tasks.jsonl`；`pilot`、`p1`、`p2` 按波生成 `wave_001/tasks.jsonl` 等。生产全扫入口见 [README](usage.md#生产考点扫描与分波合库)。
 
 ```sh
 "$PY" tools/prepare_concept_waves.py --tier gold --output shards/concept_gold_new
 TASKS=shards/concept_gold_new/tasks.jsonl
 "$PY" tools/concept_jury.py annotate "$TASKS" --engine codex \
-  --model gpt-6.2-sol --batch-size 12 --workers 4 --output shards/annotations.jsonl \
+  --model "$MODEL" --batch-size 12 --workers 4 --output shards/annotations.jsonl \
   --retry-out shards/annotations_retry.jsonl
-"$PY" tools/concept_jury.py jury "$TASKS" --output shards/jury.jsonl
+"$PY" tools/concept_jury.py jury "$TASKS" --output shards/jury.jsonl \
+  --seat "codex:$MODEL" --seat "codex:$MODEL_B" --seat "codex:$MODEL_C" --judge "codex:$JUDGE"
 ```
 
 验收时使用与参考集题号和输入哈希匹配的预测文件。新生成的 `--tier gold` 任务用于新抽样。完整包提供配套的参考集。自行建库时需标注自己的参考集，并按实际文件名修改命令。
@@ -37,7 +52,7 @@ PRED=shards/matched_predictions.jsonl  # 替换为实际预测文件
 "$PY" tools/eval_concept_gate.py --gold tests/fixtures/concept_gold_v2.jsonl --pred "$PRED"
 ```
 
-输出旁的 `.report.json` 记录词表和提示词摘要、已完成批次、耗时、失败原因及席位一致率。用同一配置和输出路径续跑。单批最多三次尝试，失败的原任务可用 retry 文件再次运行。陪审席各自独立，三份判断均有分歧时，由裁决席查看任务原解和三份证据。多数主项保留，需要裁决的主项以裁决意见补足。必需板块和缺口取并集，范围状态按三席多数决。词表缺口和主副项分歧独立处理。合议结果标记 `confidence=consensus`。同家族退化席位在报告中可见。
+输出旁的 `.report.json` 记录词表和提示词摘要、已完成批次、耗时、失败原因及席位一致率。用同一配置和输出路径续跑。单批最多三次尝试，失败的原任务可用 retry 文件再次运行。陪审席各自独立，三份判断均有分歧时，由裁决席查看任务原解和三份证据。多数主项保留，需要裁决的主项以裁决意见补足。必需板块和缺口取并集，范围状态按三席多数决。词表缺口和主副项分歧独立处理。合议结果标记 `confidence=consensus`。
 
 ## 三层验收
 

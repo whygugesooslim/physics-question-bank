@@ -70,7 +70,7 @@ def _path(root, relative):
     return path
 
 
-def _card_material(card, folder, target=None):
+def card_material(card, folder, target=None):
     # The same card traversal used when publishing cards also finds retained OLE
     # inputs that the Word renderer may use in place of an image preview.
     render = {key: card[key] for key in ('question_type', 'stem', 'options', 'parts', 'answer', 'solution')}
@@ -99,7 +99,22 @@ def _card_relpath(ident):
     return f'cards/{ident}/card.json'
 
 
-def publish_lock(out, spec, version, selected, coverage, family_reuse):
+def publish_directory(stage, out):
+    """Windows cannot rename a directory over an existing empty directory."""
+    if out.exists():
+        if not out.is_dir() or out.is_symlink() or any(out.iterdir()):
+            raise PackError('OUTPUT_EXISTS', '输出目录已含文件，请为新锁指定独立目录')
+        out.rmdir()  # also refuses a concurrent writer's new files
+        try:
+            stage.rename(out)
+        except OSError:
+            out.mkdir(exist_ok=True)
+            raise
+    else:
+        stage.rename(out)
+
+
+def publish_lock(out, spec, version, selected, coverage, family_reuse, *, root=None):
     """Publish a new directory; selected contains (group_id, query row, scope snapshot)."""
     out = Path(out).resolve()
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -118,14 +133,14 @@ def publish_lock(out, spec, version, selected, coverage, family_reuse):
                 profile['question_id'] = ident
                 validate_whole_profile(profile, expected_version=version)
                 relpath = _card_relpath(ident)
-                card = read_card(ident, row['card_relpath'])
+                card = read_card(ident, row['card_relpath'], root=root)
                 if (card['status'] != 'ready' or not card['answer'] or
                         card['question_type'] != row['question_type'] or
                         provenance(card) != row['solution_source']):
                     raise ValueError('题卡与发布索引不一致')
                 destination = (stage / relpath).parent
                 destination.mkdir(parents=True)
-                render_digest, assets = _card_material(card, card_directory(ident), destination)
+                render_digest, assets = card_material(card, card_directory(ident, root=root), destination)
                 (stage / relpath).write_text(canonical_json(card) + '\n', encoding='utf-8')
             except (KeyError, OSError, TypeError, ValueError) as exc:
                 raise PackError('SNAPSHOT_INVALID', f'第 {position} 题 {ident}：{exc}',
@@ -137,7 +152,7 @@ def publish_lock(out, spec, version, selected, coverage, family_reuse):
             ))
         lock['lock_hash'] = lock_digest(lock)
         (stage / 'pack_lock.json').write_text(canonical_json(lock) + '\n', encoding='utf-8')
-        stage.rename(out)
+        publish_directory(stage, out)
     return lock
 
 
@@ -183,7 +198,7 @@ def validated_snapshot(path):
             card = read_json(card_file)
             if card['id'] != ident:
                 raise ValueError('快照题卡 ID 与清单不同')
-            if _card_material(card, card_file.parent) != (item['card_render_digest'], item['asset_digests']):
+            if card_material(card, card_file.parent) != (item['card_render_digest'], item['asset_digests']):
                 raise ValueError('快照题卡或素材摘要不同')
         except (KeyError, OSError, TypeError, ValueError) as exc:
             raise PackError('SNAPSHOT_INVALID', f'第 {position} 题 {ident}：{exc}',

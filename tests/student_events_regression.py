@@ -3,11 +3,10 @@ from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
-import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import _test_setup  # Make sibling tools importable.
 
 import init_db
 import pack_adoption
@@ -132,6 +131,10 @@ def event_progress(db):
         assert state(db) == before
     assert snapshot(db, "SELECT raw_text,structured_json,applied_at FROM student_events WHERE event_id='initial'") == [
         (raw, None, None)]
+    # Imported legacy notes may have second-resolution UTC timestamps.
+    with db:
+        db.execute("UPDATE student_events SET occurred_at=replace(occurred_at,'.000000+','+') "
+                   "WHERE event_id='initial'")
     assert ingest(db, 'initial', progress=progress)['progress'] == 3
     with db:
         writes = db.total_changes

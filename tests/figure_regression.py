@@ -2,13 +2,12 @@
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 
 import docx
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import _test_setup  # Make sibling tools importable.
 from build_exam import export_pdfs
 from ingest_docx import embedded_choice, has_figures, missing_figure_reference, paragraph
 from pack_audit import _inspect_docx, _inspect_pdf

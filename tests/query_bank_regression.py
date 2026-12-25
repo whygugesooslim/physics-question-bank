@@ -7,8 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT/'tools'))
+from _test_setup import ROOT
 
 from backfill_sources import extract_metadata
 from init_db import BANK_META, SCHEMA
@@ -103,6 +102,8 @@ def check_query(run):
     assert result['matched_sources'] == [dict(pool='05', year=2022, region='广东',
                                              source_file='2022年广东真题.docx', source_question_no='1')]
     assert all('matched_sources' not in row for row in full)
+    assert ids('--topic', '磁场') == ids('--topic', 'P11')
+    assert ids('--topic', '不存在') == []
     assert set(ids('--exclude-topic', '电磁感应')) == {'A', 'B', 'D', 'E', 'F'}
     assert ids('--exclude-topic', 'P11', '--exclude-topic', '电磁感应') == []
     assert ids('--exkw', '磁场', '--exclude-keyword', '无出处') == []

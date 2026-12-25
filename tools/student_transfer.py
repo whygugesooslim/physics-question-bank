@@ -267,6 +267,25 @@ def _report(root, student, profile, unresolved):
     return stored, (root / location, content)
 
 
+def _publish_report(temp, path, content):
+    try:
+        os.link(temp, path)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        # exFAT and some network drives lack hard links. Refuse to replace existing evidence.
+        destination = path.open('xb')
+    try:
+        with destination:
+            destination.write(content)
+            destination.flush()
+            os.fsync(destination.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
 def _write_report(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = NamedTemporaryFile(dir=path.parent, delete=False)
@@ -277,7 +296,7 @@ def _write_report(path, content):
             handle.flush()
             os.fsync(handle.fileno())
         try:
-            os.link(temp, path)
+            _publish_report(temp, path, content)
         except FileExistsError:
             if path.read_bytes() != content:
                 raise ValueError(f'本机已有不同内容的历史报告：{path}')
@@ -285,7 +304,7 @@ def _write_report(path, content):
         temp.unlink(missing_ok=True)
 
 
-def import_student(db, payload, *, database, root):
+def import_student(db, payload, *, database, root, backup_created=False):
     """Import all rows or return readable conflicts without writing any rows."""
     root, database = Path(root).resolve(), Path(database).resolve()
     if not db.in_transaction or db.execute('PRAGMA foreign_keys').fetchone()[0] != 1:
@@ -352,7 +371,8 @@ def import_student(db, payload, *, database, root):
         profile, = pending['students']
         stored, report = _report(root, student, profile, unresolved)
         pending['students'] = [dict(profile, history_report=_json(stored))]
-    backup_database(database)
+    if not backup_created:
+        backup_database(database)
     db.execute('SAVEPOINT import_student')
     try:
         for table, items in pending.items():

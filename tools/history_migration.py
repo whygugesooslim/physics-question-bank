@@ -353,7 +353,10 @@ def backup_database(database):
             temp = Path(handle.name)
         try:
             with read_only(database) as source, closing(sqlite3.connect(temp)) as copy:
-                source.backup(copy)
+                def check_lock(status, remaining, total):
+                    if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise sqlite3.OperationalError('备份时数据库被锁定，请结束其他写入后重试')
+                source.backup(copy, progress=check_lock)
             temp.replace(target)
         finally:
             temp.unlink(missing_ok=True)

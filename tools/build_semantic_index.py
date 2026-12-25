@@ -15,7 +15,7 @@ from time import perf_counter
 from unicodedata import normalize
 
 from card_store import read_card
-from init_db import DB, ROOT, connect
+from init_db import DB, ROOT, bank_root, connect, corpus_revision, enable_corpus_revision
 from profile_rules import get_active_rubric_version
 
 INDEX = DB.with_name('semantic_index.sqlite3')
@@ -104,15 +104,30 @@ def block_text(block):
     return ' '.join(runs_text(runs) for row in block['rows'] for cell in row for runs in cell)
 
 
-def option_text(row):
+def option_text(row, root):
     stem, inline = strip_options(row['stem_text'])
     try:
-        card = read_card(row['id'], row['card_relpath'])
+        card = read_card(row['id'], row['card_relpath'], root=root)
     except FileNotFoundError:
         return stem, inline
     options = [block_text(block) for section in (card, *card.get('parts', ()))
                for option in section.get('options', ()) for block in option['blocks']]
     return stem, ' '.join(options).strip() or inline
+
+
+def vocabulary_for(db):
+    """Include bank-specific terms without invalidating the original bank's index."""
+    raw = VOCAB.read_bytes()
+    items = json.loads(raw)['items']
+    fingerprint = sha256(raw)
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='concepts'").fetchone():
+        known = {item['id'] for item in items}
+        for ident, name, aliases in db.execute('SELECT id, name, aliases_json FROM concepts ORDER BY id'):
+            if ident not in known:
+                term = dict(id=ident, name=name, aliases=json.loads(aliases))
+                items.append(term)
+                fingerprint.update(json.dumps(term, sort_keys=True).encode())
+    return fingerprint.hexdigest(), items
 
 
 def concept_rows(db):
@@ -131,13 +146,14 @@ def question_rows(db, rubric_version):
 
 
 def document_rows(db, vocabulary, *, rubric_version):
+    root = bank_root(db)
     terms = {item['id']: ' '.join(' '.join(bigrams(label)) for label in labels(item)) for item in vocabulary}
     linked = defaultdict(list)
     for ident, term in concept_rows(db):
         if term in terms:
             linked[ident].append(terms[term])
     for row in question_rows(db, rubric_version):
-        stem, options = option_text(row)
+        stem, options = option_text(row, root)
         yield (row['id'], ' '.join(linked.get(row['id'], ())),
                *(' '.join(bigrams(value)) for value in (row['key_move'], row['facts'], stem, options)))
 
@@ -154,18 +170,19 @@ def corpus_digest(db, rubric_version):
     return digest.hexdigest()
 
 
-def build_index():
+def build_index(*, root=None):
     started = perf_counter()
-    raw_vocab = VOCAB.read_bytes()
-    vocabulary = json.loads(raw_vocab)['items']
+    index = INDEX if root is None else root / 'db' / INDEX.name
     has_fts = fts5_available()
-    descriptor, temporary = mkstemp(dir=INDEX.parent, prefix='.semantic-index-', suffix='.sqlite3')
+    descriptor, temporary = mkstemp(dir=index.parent, prefix='.semantic-index-', suffix='.sqlite3')
     os.close(descriptor)
     temporary = Path(temporary)
     try:
-        with closing(connect(readonly=True)) as source, closing(sqlite3.connect(temporary)) as target, target:
+        with closing(connect(readonly=True, root=root)) as source, closing(sqlite3.connect(temporary)) as target, target:
             source.execute('BEGIN')
+            vocab_hash, vocabulary = vocabulary_for(source)
             rubric = get_active_rubric_version(source)
+            revision = corpus_revision(source)
             before = corpus_digest(source, rubric)
             count = source.execute('SELECT count(*) FROM questions').fetchone()[0]
             target.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
@@ -173,7 +190,8 @@ def build_index():
                            ', '.join(f'{name} TEXT NOT NULL' for name in FIELDS) + ')')
             target.executemany(f'INSERT INTO semantic_documents (question_id, {FIELD_SQL}) VALUES (?,?,?,?,?,?)',
                                document_rows(source, vocabulary, rubric_version=rubric))
-            meta = dict(corpus_sha256=before, source_rows=count, vocabulary_sha256=sha256(raw_vocab).hexdigest(),
+            meta = dict(corpus_sha256=before, source_rows=count, corpus_revision=revision,
+                        rubric_version=rubric, vocabulary_sha256=vocab_hash,
                         tokenizer_version=TOKENIZER_VERSION, fts5=has_fts)
             target.executemany('INSERT INTO metadata VALUES (?,?)',
                                ((key, json.dumps(value)) for key, value in meta.items()))
@@ -185,14 +203,14 @@ def build_index():
             if (target.execute('SELECT count(*) FROM semantic_documents').fetchone()[0] != count
                     or target.execute('PRAGMA quick_check').fetchall() != [('ok',)]):
                 raise ValueError('旁路索引行数或完整性校验失败')
-        with closing(connect(readonly=True)) as source:
+        with closing(connect(readonly=True, root=root)) as source:
             source.execute('BEGIN')
-            if corpus_digest(source, get_active_rubric_version(source)) != before or VOCAB.read_bytes() != raw_vocab:
+            if corpus_digest(source, get_active_rubric_version(source)) != before or vocabulary_for(source)[0] != vocab_hash:
                 raise ValueError('构建期间检索语料或词表有更新，请重新构建')
-        os.replace(temporary, INDEX)
+        os.replace(temporary, index)
     finally:
         temporary.unlink(missing_ok=True)
-    return dict(meta, index=str(INDEX), bytes=INDEX.stat().st_size, seconds=round(perf_counter() - started, 3))
+    return dict(meta, index=str(index), bytes=index.stat().st_size, seconds=round(perf_counter() - started, 3))
 
 
 def python_bm25(documents, query_terms):
@@ -224,19 +242,28 @@ def python_bm25(documents, query_terms):
             for ident, (length, hits) in matches.items()}
 
 
-def lexical_scores(db, raw_vocab, vocabulary, tokens, *, rubric_version):
+def current_corpus(db, meta, rubric_version):
+    revision = corpus_revision(db)
+    if revision and meta.get('corpus_revision'):
+        return revision == meta['corpus_revision'] and rubric_version == meta.get('rubric_version')
+    # Older banks/sidecars and databases with missing triggers retain full verification.
+    return meta['corpus_sha256'] == corpus_digest(db, rubric_version)
+
+
+def lexical_scores(db, vocab_hash, vocabulary, tokens, *, rubric_version):
     fallback = '已通过 PHYSICS_SEMANTIC_FORCE_PYTHON=1 强制降级' if (
         os.environ.get('PHYSICS_SEMANTIC_FORCE_PYTHON') == '1') else ''
     path = db.execute('PRAGMA database_list').fetchone()[2]
-    if path and INDEX.is_file():
+    index_path = Path(path).with_name(INDEX.name) if path else None
+    if index_path and index_path.is_file():
         try:
-            with closing(sqlite3.connect(INDEX.as_uri() + '?mode=ro', uri=True)) as index:
+            with closing(sqlite3.connect(index_path.as_uri() + '?mode=ro', uri=True)) as index:
                 index.execute('BEGIN')
                 meta = {key: json.loads(value) for key, value in index.execute('SELECT key,value FROM metadata')}
                 if (meta.get('tokenizer_version') != TOKENIZER_VERSION
-                        or meta.get('vocabulary_sha256') != sha256(raw_vocab).hexdigest()
+                        or meta.get('vocabulary_sha256') != vocab_hash
                         or not meta.get('corpus_sha256')
-                        or meta['corpus_sha256'] != corpus_digest(db, rubric_version)):
+                        or not current_corpus(db, meta, rubric_version)):
                     raise ValueError('旁路索引已过期或检索语料不同')
                 if not fallback and meta.get('fts5'):
                     expression = ' OR '.join(f'"{token}"' for token in tokens)
@@ -265,13 +292,12 @@ def semantic_scores(db, description, has_concepts, *, rubric_version=None):
     tokens = tuple(bigrams(description))
     if not tokens:
         return None
-    raw_vocab = VOCAB.read_bytes()
-    vocabulary = json.loads(raw_vocab)['items']
-    tokens, controlled = expand_query(description, tokens, vocabulary)
     db.execute('SAVEPOINT semantic_read')
     try:
+        vocab_hash, vocabulary = vocabulary_for(db)
+        tokens, controlled = expand_query(description, tokens, vocabulary)
         rubric = get_active_rubric_version(db) if rubric_version is None else rubric_version
-        scores = lexical_scores(db, raw_vocab, vocabulary, tokens, rubric_version=rubric)
+        scores = lexical_scores(db, vocab_hash, vocabulary, tokens, rubric_version=rubric)
         if controlled and has_concepts:
             for ident, count in db.execute("""
                 SELECT question_id, count(*) FROM question_concepts
@@ -285,8 +311,16 @@ def semantic_scores(db, description, has_concepts, *, rubric_version=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument('--enable-revision', action='store_true', help='为旧主库安装语料更新触发器后重建索引')
+    args = parser.parse_args()
     try:
+        if args.enable_revision:
+            if not DB.is_file():
+                raise ValueError('主库不存在')
+            with closing(connect()) as source, source:
+                source.execute('BEGIN IMMEDIATE')
+                get_active_rubric_version(source)
+                enable_corpus_revision(source)
         result = build_index()
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.exit(1, f'构建语义索引失败 · {exc}\n')

@@ -1,0 +1,5 @@
+# 词表摘要与索引绑定，题卡及插图按原始字节分发。
+/config/concepts.json text eol=lf
+/examples/gaokao_sample/** -text
+*.sqlite3 binary
+/config/concept_annotation_prompt.txt text eol=lf

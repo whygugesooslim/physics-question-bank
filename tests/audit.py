@@ -2,12 +2,9 @@
 import argparse
 import json
 import re
-import sys
-from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-ROOT=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT/'tools'))
+from _test_setup import ROOT
 from card_store import card_directory,read_card
 from ingest_docx import all_runs, card_blocks, has_figures, xml
 from init_db import connect

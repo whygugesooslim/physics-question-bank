@@ -40,3 +40,16 @@
 !/tests/fixtures/vision/scans/
 !/tests/fixtures/vision/scans/question.png
 !/tests/fixtures/vision/scans/solution.png
+
+# 仅开放经校验的内置示例，根目录完整题库及 SQLite 日志仍由首行规则忽略。
+!/.gitattributes
+!/examples/gaokao_sample/
+!/examples/gaokao_sample/db/
+!/examples/gaokao_sample/db/physics_bank.sqlite3
+!/examples/gaokao_sample/db/semantic_index.sqlite3
+!/examples/gaokao_sample/cards/
+!/examples/gaokao_sample/cards/Q????????????????????????/
+!/examples/gaokao_sample/cards/Q*/card.json
+!/examples/gaokao_sample/cards/Q*/assets/
+!/examples/gaokao_sample/cards/Q*/assets/*.png
+!/examples/gaokao_sample/cards/Q*/assets/*.jpeg

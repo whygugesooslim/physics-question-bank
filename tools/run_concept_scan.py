@@ -19,9 +19,10 @@ from time import perf_counter
 
 from PIL import Image
 
+from annotation_cli import Seat, executable, invoke_closed_book, scan_model
 from build_concepts import VOCAB, read_vocab
 from card_store import atomic_json
-from concept_jury import BatchRunner, Seat, TASK_FIELDS, executable, json_records, validate_answer
+from concept_jury import BatchRunner, TASK_FIELDS, json_records, validate_answer
 from profile_rules import get_active_rubric_version
 from init_db import ROOT, config, connect, json_line
 from prepare_concept_waves import task_for_question
@@ -30,11 +31,8 @@ PROMPT = ROOT / 'config/concept_annotation_prompt.txt'
 PROMPT_SHA256 = '47b5f414ca8bb7bcbc05225d78ac1a6807ffea314dd4e88755d8d9d119efa3a0'
 GOLD = ROOT / 'tests/fixtures/concept_gold.jsonl'
 SHARDS = ROOT / 'shards'
-SEAT = Seat('codex', 'gpt-6.2-sol')
 MODES = dict(batch500='concept_batch500', full='concept_full')
 GROUPS = ('random_val100', 'random_other', 'focus')
-FEATURES = ('unified_exec', 'shell_tool', 'apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v2',
-            'memories', 'incremental_tools', 'incremental_tools_legacy')
 # Use only specific signals in the active original solution. Queue entries require human review.
 SIGNALS = {
     'P2.concurrent_force_equilibrium': r'二力平衡|两力平衡|共点力平衡|受力平衡|(?:电场力.{0,20}洛伦兹力|洛伦兹力.{0,20}电场力).{0,12}平衡',
@@ -262,46 +260,14 @@ def attachable(batch):
     return tasks, images
 
 
-def invoke_closed_book(seat, prompt, timeout, *, binary, images, output_schema=None, reasoning_effort='low'):
-    with TemporaryDirectory(prefix='concept-seat-') as work:
-        argv = [binary, 'exec', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
-                '--sandbox', 'read-only', '--json', '-m', seat.model, '-c', 'web_search="disabled"',
-                '-c', 'mcp_servers={}', '-c', f'model_reasoning_effort="{reasoning_effort}"']
-        if reasoning_effort == 'high':
-            argv.extend(('--disable', 'fast_mode', '--disable', 'ultrafast_mode'))
-        for feature in FEATURES:
-            argv.extend(('--disable', feature))
-        if output_schema is not None:
-            schema_path = Path(work)/'output_schema.json'
-            schema_path.write_text(json_line(output_schema),encoding='utf-8')
-            argv.extend(('--output-schema', str(schema_path)))
-        for index, (suffix, raw) in enumerate(images, 1):
-            path = Path(work) / f'attachment-{index:03d}{suffix}'
-            path.write_bytes(raw)
-            argv.extend(('--image', str(path)))
-        # '--' ends the variadic image option before the stdin prompt marker.
-        result = subprocess.run([*argv, '--', '-'], cwd=work, input=prompt, encoding='utf-8',
-                                capture_output=True, timeout=timeout)
-    events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-    if any(event.get('item', {}).get('type') in ('command_execution', 'mcp_tool_call', 'web_search',
-                                                'collab_tool_call', 'dynamic_tool_call', 'file_change')
-           for event in events):
-        raise ValueError('闭卷席位出现工具调用，丢弃该批输出')
-    if result.returncode or not any(event.get('type') == 'turn.completed' for event in events):
-        failure = next((event.get('message', '') for event in reversed(events) if event.get('type') == 'error'), '')
-        raise ValueError(f'Codex 未成功结束（{result.returncode}）：{failure or result.stderr[-220:]}')
-    return next((event['item']['text'] for event in reversed(events) if event.get('type') == 'item.completed'
-                 and event.get('item', {}).get('type') == 'agent_message'), '')
-
-
-def annotate(batch, prompt, vocabulary, topics, timeout, binary, max_attempts=3):
+def annotate(batch, prompt, vocabulary, topics, timeout, binary, seat, max_attempts=3):
     try:
         tasks, images = attachable(batch)
     except (OSError, ValueError) as exc:
         return None, [dict(error=str(exc), seconds=0, attachment_error=True)]
     caller = partial(invoke_closed_book, binary=binary, images=images)
     runner = BatchRunner(prompt, vocabulary, topics, timeout, caller=caller)
-    answers, attempts = runner.attempts(tasks, [(SEAT, 0)] * max_attempts, 'annotator')
+    answers, attempts = runner.attempts(tasks, [(seat, 0)] * max_attempts, 'annotator')
     if answers is not None:
         answers = {ident: dict(row, confidence='llm') for ident, row in answers.items()}
     return answers, attempts
@@ -513,13 +479,20 @@ def run_full(directory, meta, runner, worker, args):
     return int(bool(retry_tasks))
 
 
-def locked_scan(args):
-    prompt = PROMPT.read_bytes()
+def frozen_prompt():
+    # Allow only the line-ending conversion made by a Windows checkout.
+    prompt = PROMPT.read_bytes().replace(b'\r\n', b'\n')
     if sha256(prompt).hexdigest() != PROMPT_SHA256:
         raise ValueError('生产提示词与冻结 SHA256 不符')
+    return prompt
+
+
+def locked_scan(args):
+    seat = Seat('codex', args.model)
+    prompt = frozen_prompt()
     vocabulary, _ = read_vocab()
     topics = config()['topics']
-    signature = dict(mode=args.mode, seed=args.seed if args.mode == 'batch500' else None, seat=SEAT.label,
+    signature = dict(mode=args.mode, seed=args.seed if args.mode == 'batch500' else None, seat=seat.label,
                      prompt_sha256=PROMPT_SHA256, vocabulary_sha256=digest(VOCAB),
                      taxonomy_sha256=digest(ROOT / 'config/taxonomy.json'), batch_size=args.batch_size)
     if args.mode == 'full':
@@ -545,10 +518,11 @@ def locked_scan(args):
         print(json_line({key: final[key] for key in ('total', 'completed', 'merged', 'retry_remaining',
                                                     'waves_finished', 'wall_seconds')}), flush=True)
         return int(bool(final['retry_remaining']))
-    binary = executable(SEAT.engine)
+    binary = executable(seat.engine)
     text = prompt.decode('utf-8')
     runner = BatchRunner(text, vocabulary, topics, args.timeout)
-    worker = partial(annotate, prompt=text, vocabulary=vocabulary, topics=topics, timeout=args.timeout, binary=binary)
+    worker = partial(annotate, seat=seat, prompt=text, vocabulary=vocabulary, topics=topics,
+                     timeout=args.timeout, binary=binary)
     if args.mode == 'full':
         return run_full(directory, meta, runner, worker, args)
     source = []
@@ -578,6 +552,7 @@ def locked_scan(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', required=True, choices=MODES)
+    parser.add_argument('--model', help='本机 Codex CLI 可用的模型名，续跑须与冻结记录一致')
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--batch-size', type=int, default=15, choices=(15, 20))
     parser.add_argument('--wave-size', type=int, default=500)
@@ -588,6 +563,10 @@ def main():
     parser.add_argument('--reuse-batch', type=Path, help='复用已冻结的 batch500 任务与原始抽样记录')
     parser.add_argument('--prepare-only', action='store_true')
     args = parser.parse_args()
+    try:
+        args.model = scan_model(args.model)
+    except (OSError, ValueError, argparse.ArgumentTypeError) as exc:
+        parser.error(str(exc))
     if args.workers < 1 or args.timeout <= 0 or args.wave_size < 1:
         parser.error('并发数、波次大小与超时须为正数')
     if args.auto_merge and args.mode != 'full':

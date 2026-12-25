@@ -476,6 +476,11 @@ def run_profile_command(args):
     readonly = command in ('show', 'weakness', 'mastery', 'export')
     if command == 'weakness' and args.limit < 1:
         raise ValueError('--limit 须为正整数')
+    if command == 'import':
+        from history_migration import backup_database
+        payload = read_json(args.file)
+        # Schema upgrades may already hold an exclusive lock before the first INSERT.
+        backup_database(DB)
     with closing(connect(readonly=readonly)) as db, db:
         db.execute('BEGIN' if readonly else 'BEGIN IMMEDIATE')
         if not readonly:
@@ -515,7 +520,7 @@ def run_profile_command(args):
         from student_transfer import import_student
 
         ensure_pack_schema(db)
-        result = import_student(db, read_json(args.file), database=DB, root=ROOT)
+        result = import_student(db, payload, database=DB, root=ROOT, backup_created=True)
         if result['status'] == 'conflict':
             db.rollback()
         return result

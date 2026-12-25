@@ -1,6 +1,5 @@
 from pathlib import Path
 import re
-import sys
 import tempfile
 import unittest
 
@@ -8,8 +7,7 @@ from docx import Document
 from docx.oxml import parse_xml
 from lxml import etree
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT/'tools'))
+import _test_setup  # Make sibling tools importable.
 from build_exam import export_pdfs
 from omml import omml
 from merge_vision_cards import paragraph_runs
@@ -23,6 +21,41 @@ EXAMPLES=(r'10\%\sim20\%',r'(v/t)^2',r'[v_0+(a t)]^2',
           r'\overset{\frown}{CDE}',r'\sum F\Delta x',r'A\longrightarrow B')
 
 class FormulaTest(unittest.TestCase):
+    def test_plain_tokens_and_delimiters(self):
+        for strict in (False, True):
+            for src, expected in [('f(x, y)', 'f(x, y)'), ('v_1,v_2', 'v1,v2'),
+                                  (r'pi+\pi', 'pi+π'), (r'1\,m,0', '1\u2009m,0')]:
+                node = parse_xml(omml(src, strict=strict))
+                self.assertEqual(''.join(node.xpath('.//m:t/text()', namespaces=NS)), expected)
+        for left, right in [('<', '>'), ('"', '&')]:
+            node = parse_xml(omml(r'\left' + left + r'x\right' + right))
+            self.assertEqual(node.xpath('.//m:begChr/@m:val', namespaces=NS), [left])
+            self.assertEqual(node.xpath('.//m:endChr/@m:val', namespaces=NS), [right])
+        with self.assertRaises(ValueError):
+            omml(r'\left<x\right>', strict=True)
+        self.assertEqual(paragraph_runs('$f(0,L)$')[0]['text'], 'f(0,L)')
+
+    def test_asymmetric_page_and_fonts(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from docx.oxml.ns import qn
+        import layout
+        from build_exam import configure, render_math
+        prior = omml("x")
+        cfg = deepcopy(layout.layout())
+        cfg['page'].update(margin_bottom_cm=3, margin_right_cm=4)
+        for key in cfg['fonts']:
+            cfg['fonts'][key] = 'Test & ' + key.split('_')[0]
+        with patch('layout.layout', return_value=cfg), patch('build_exam.layout', return_value=cfg):
+            doc = Document()
+            configure(doc, '试卷', '学生版')
+            self.assertAlmostEqual(doc.sections[0].bottom_margin.cm, 3, places=2)
+            self.assertAlmostEqual(doc.sections[0].right_margin.cm, 4, places=2)
+            self.assertEqual(doc.styles['Normal'].element.rPr.rFonts.get(qn('w:eastAsia')), 'Test & chinese')
+            self.assertEqual(doc.styles['Normal'].font.name, 'Test & latin')
+            self.assertEqual(parse_xml(omml('x')).find('.//' + qn('w:rFonts')).get(qn('w:ascii')), 'Test & math')
+            self.assertEqual(render_math(prior).find('.//' + qn('w:rFonts')).get(qn('w:hAnsi')), 'Test & math')
+
     def test_structure(self):
         for formula in EXAMPLES:
             with self.subTest(formula=formula):

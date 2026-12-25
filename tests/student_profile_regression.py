@@ -10,8 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
+from _test_setup import ROOT
 
 import init_db
 from student_events import RESULT_SNAPSHOT
@@ -220,7 +219,19 @@ def main():
         assert show['accuracy'] == 1/3 and show['score_rate'] == 8/12
         assert {STUDENT, '仅历史', '仅成绩', '仅成绩旧档'} <= {row['student'] for row in cli('show')}
 
+        from student_performance import query_conditions, summarize
+        def sample(count, score, assistance):
+            rows = [dict(question_id=str(i), assistance=assistance, status='partial',
+                         score=score, max_score=100) for i in range(count)]
+            return dict(groups=summarize(rows), sample_insufficient=count < 3)
+        concepts = {'strong': sample(3, 99, 'independent'), 'weak': sample(2, 0, 'independent'),
+                    'unknown': sample(4, 0, 'unknown')}
+        gap = dict(question_id='g', status='wrong', assistance='unknown', topic_code='P3', skill_tags=['a'])
+        conditions = query_conditions([gap], concepts, {'g'})
+        assert [x['filters']['concept'][0] for x in conditions] == ['weak', 'strong']
+        assert conditions[0]['sample_insufficient']
         weak = cli('weakness', '--student', ALIAS, '--recommend', '--limit', '3')
+        assert all(x['assistance'] == ['independent'] for x in weak['query_conditions'])
         assert weak['topics']['P1']['wrong'] == weak['skills'][TAG]['partial'] == 1
         assert weak['skills'][TAG]['mean_score_rate'] == .25
         assert weak['dimensions']['insight']['2']['samples'] == 4

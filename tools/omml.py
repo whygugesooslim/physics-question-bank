@@ -10,8 +10,9 @@
 6. 负号用 ASCII '-'，SimSun 没有 U+2212 字形。
 """
 import re
+from xml.sax.saxutils import quoteattr
 
-from init_db import CHINESE_FONT, MATH_FONT, SERIF_FONT
+from layout import font as layout_font
 
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -53,9 +54,10 @@ def _esc(s):
 
 def mr(text, size=10.5, upright=False):
     """一个 OMML run。upright=True 用正体（单位、文字）。"""
+    face = quoteattr(layout_font('math'))
     sty = '<m:rPr><m:sty m:val="p"/></m:rPr>' if upright else ''
-    return (f'<m:r>{sty}<w:rPr><w:rFonts w:ascii="{MATH_FONT}" '
-            f'w:hAnsi="{MATH_FONT}"/><w:b w:val="0"/><w:i w:val="0"/>'
+    return (f'<m:r>{sty}<w:rPr><w:rFonts w:ascii={face} '
+            f'w:hAnsi={face}/><w:b w:val="0"/><w:i w:val="0"/>'
             f'<w:sz w:val="{int(round(size*2))}"/>'
             f'</w:rPr><m:t xml:space="preserve">{_esc(text)}</m:t></m:r>')
 
@@ -88,7 +90,7 @@ def mrad(e, size=10.5):
 
 
 def mdelim(e, beg='(', end=')', size=10.5):
-    return (f'<m:d><m:dPr><m:begChr m:val="{beg}"/><m:endChr m:val="{end}"/>'
+    return (f'<m:d><m:dPr><m:begChr m:val={quoteattr(beg)}/><m:endChr m:val={quoteattr(end)}/>'
             f'</m:dPr><m:e>{e}</m:e></m:d>')
 
 
@@ -233,8 +235,6 @@ class _P:
         tok = self.next()
         if tok is None:
             return mr('', self.size)
-        if tok in SYM:
-            return mr(SYM[tok], self.size, upright=tok in ('times', 'div', 'cdot', 'pm', 'le', 'ge', 'ne', 'approx', 'to', 'quad', 'qquad', ','))
         if tok.startswith('\\'):
             cmd = tok[1:]
             if cmd == 'frac':
@@ -484,10 +484,10 @@ def setup_document(doc):
     for a in ('asciiTheme', 'hAnsiTheme', 'eastAsiaTheme', 'cstheme'):
         if rfonts.get(qn('w:' + a)) is not None:
             del rfonts.attrib[qn('w:' + a)]
-    rfonts.set(qn('w:ascii'), SERIF_FONT)
-    rfonts.set(qn('w:hAnsi'), SERIF_FONT)
-    rfonts.set(qn('w:eastAsia'), CHINESE_FONT)
-    rfonts.set(qn('w:cs'), SERIF_FONT)
+    rfonts.set(qn('w:ascii'), layout_font('latin'))
+    rfonts.set(qn('w:hAnsi'), layout_font('latin'))
+    rfonts.set(qn('w:eastAsia'), layout_font('chinese'))
+    rfonts.set(qn('w:cs'), layout_font('latin'))
 
     ppr = dd.find(qn('w:pPrDefault'))
     if ppr is None:
@@ -505,6 +505,6 @@ def setup_document(doc):
     sp.set(qn('w:lineRule'), 'auto')
 
     normal = doc.styles['Normal']
-    normal.font.name = SERIF_FONT
+    normal.font.name = layout_font('latin')
     normal.font.size = Pt(10.5)
-    normal.element.rPr.rFonts.set(qn('w:eastAsia'), CHINESE_FONT)
+    normal.element.rPr.rFonts.set(qn('w:eastAsia'), layout_font('chinese'))

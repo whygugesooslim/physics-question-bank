@@ -12,7 +12,7 @@ from lxml import etree
 from PIL import Image, ImageOps
 
 from answer_sections import choice_key
-from card_store import card_directory, install_revision, read_card
+from card_store import corrected_identities, card_directory, install_revision, read_card
 from ingest_docx import (answer_fingerprint, block_text, card_identity, copy_assets, digest,
                          embedded_choice, family_identity, has_family_version, has_figures, insert_card,
                          materialize_family, missing_figure_reference, paragraph, record_source, write_card, xml)
@@ -475,6 +475,14 @@ def merge(db, submissions, records, pending, base, *, expected_version, repair_f
         db.execute('BEGIN IMMEDIATE')
         require_active_rubric_version(db, expected_version)
         versioned = has_family_version(db)
+        # Compare all standards under the established ID, including older transcriptions.
+        aliases = corrected_identities(db)
+        for key in aliases.keys() & grouped.keys():
+            ident, original = aliases[key]
+            variants = grouped.pop(key)
+            for card, *_ in variants:
+                card.update(id=ident, content_hash=original)
+            grouped[original].extend(variants)
         for variants in grouped.values():
             merge_group(db, variants, spool, expected_version, repair_formulas, versioned)
     return results

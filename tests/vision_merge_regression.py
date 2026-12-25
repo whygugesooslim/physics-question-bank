@@ -3,12 +3,10 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
-import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT/'tools'))
+from _test_setup import ROOT
 import card_store
 import init_db
 import merge_vision_cards as vision
@@ -91,6 +89,16 @@ def exercise(db, root):
     assert db.execute('SELECT question_id FROM question_sources WHERE source_file=?',
                       (old['source']['source_file'],)).fetchone()[0] == ident
     assert path.read_bytes() == before and not db.execute('PRAGMA foreign_key_check').fetchall()
+
+    # A punctuation repair must keep the old ID and still check the answer.
+    corrected = submission('revised', stem_paragraphs=['坐标为 $P(x,y)$'])
+    revised, *_ = vision.build_card(record('revised'), [corrected], init_db.config(), FIXTURE/'scans', '4d-v2')
+    with db:
+        db.execute("INSERT INTO question_content_aliases VALUES(?,?)", (revised['content_hash'], ident))
+    result, = run(db, dict(corrected, profile=None))
+    assert result['outcome'] == 'deduplicated' and result['question_id'] == ident
+    assert run(db, dict(corrected, answer_paragraphs=['A']))[0]['outcome'] == 'needs_review'
+    assert not db.execute("SELECT 1 FROM questions WHERE id=?", (revised['id'],)).fetchone()
 
 
 if __name__ == '__main__':

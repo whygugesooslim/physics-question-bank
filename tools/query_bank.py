@@ -10,7 +10,7 @@ from collections import defaultdict
 from contextlib import closing
 from difflib import get_close_matches
 
-from init_db import config, connect, used_questions
+from init_db import DB, SAMPLE_ROOT, config, connect, used_questions
 from profile_rules import (PROFILE_COLUMNS, RATED_SQL, VERSIONS, ProfileError,
                            get_active_rubric_version, validate_whole_profile)
 
@@ -338,9 +338,13 @@ def filters(args, controlled, rubric_version, *, strict_profile=False, used_fami
         add("EXISTS (SELECT 1 FROM question_concepts qc WHERE qc.question_id=q.id AND qc.role='primary' "
             f'AND {in_list("qc.concept_id", controlled)}) = 1', *controlled)
     source_filters(args, add)
+    if args.topic or args.exclude_topic:
+        names = {t['name']: t['code'] for t in config()['topics']}
+        for values, negate in ((args.topic, False), (args.exclude_topic, True)):
+            if values:
+                codes = list(dict.fromkeys(names.get(value, value) for value in values))
+                add(('NOT ' if negate else '') + in_list('q.topic_code', codes), *codes)
     for options, columns, negate in (
-        (args.topic, ('q.topic_code','q.topic_name'), False),
-        (args.exclude_topic, ('q.topic_code','q.topic_name'), True),
         (args.id, ('q.id',), False),
         (args.level, ('p.overall_level',), False),
         ([args.type] if args.type is not None else getattr(args, 'question_types', None),
@@ -416,7 +420,16 @@ def current_question_scopes(db, question_ids, allowed):
     ''', params)}
 
 
-def page_sql(args, base, params, scope, semantic=False, *, paginate=True):
+def semantic_candidates(scores, needed):
+    """Retain every tie at the cutoff. Unmatched questions score zero."""
+    if needed <= 0 or len(scores) < needed:
+        return []
+    values = sorted(scores.values(), reverse=True)
+    cutoff = values[min(len(values), max(needed * 2, 32)) - 1]
+    return [ident for ident, score in scores.items() if score >= cutoff and score > 0]
+
+
+def page_sql(args, base, params, scope, semantic=False, *, paginate=True, count_base=None):
     sort = args.sort
     columns = ['q.id', 'q.family_id']
     candidate_id = 'candidates.id' if scope else 'q.id'
@@ -472,6 +485,9 @@ def page_sql(args, base, params, scope, semantic=False, *, paginate=True):
             summary_select = 'scope_eligible,scope_out_of_scope,scope_unverified, '
     else:
         first = f"eligible AS {materialized}(SELECT {', '.join(columns + sort_columns)} {base})"
+    if count_base is not None:
+        # The shortlist affects ordering only. Count against all eligible questions.
+        count_from = f'(SELECT q.family_id {count_base})'
     if semantic and args.with_meta:
         summary_columns += f', (SELECT count({count}) FROM eligible WHERE semantic_score>0) AS semantic_matches'
         summary_select += 'semantic_matches, '
@@ -597,14 +613,33 @@ def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, seman
         scores = semantic_scores(cursor, description, has_concepts, rubric_version=rubric_version)
         if scores is not None:
             db.create_function('bank_semantic', 1, lambda ident: scores.get(ident, 0.0), deterministic=True)
-    statement = page_sql(args, base, params, scope, semantic=scores is not None, paginate=paginate)
-    if paginate:
-        params.extend((args.limit, args.offset))
+
+    def fetch(source, bindings, count_base=None):
+        statement = page_sql(args, source, bindings, scope, semantic=scores is not None,
+                             paginate=paginate, count_base=count_base)
+        if paginate:
+            bindings.extend((args.limit, args.offset))
+        return cursor.execute(statement, bindings)
+
+    # Compute secondary sort keys (year, deterministic tie-breaker) only for the
+    # top semantic hits. If filters or deduplication leave a gap, use the full query.
+    results = None
+    if scores and paginate and not args.with_meta and (args.json or not scope):
+        ids = semantic_candidates(scores, args.offset + args.limit)
+        if ids:
+            bindings = [*params, json.dumps(ids)]
+            source = (f'FROM json_each(?{len(bindings)}) hits CROSS JOIN questions q ON q.id=hits.value '
+                      f'{PROFILE_JOIN}{scope_join}{where}')
+            page = fetch(source, bindings, None if args.json else base).fetchall()
+            if len(page) == args.limit and page and page[0]['id'] is not None:
+                results = page
     rows = []
     total = None
     summary = None
     semantic_matches = None
-    for result in cursor.execute(statement, params):
+    if results is None:
+        results = fetch(base, params)
+    for result in results:
         row = dict(result)
         total = row.pop('total', None)
         if scores is not None and args.with_meta:
@@ -669,9 +704,14 @@ def check_selected_questions(conn, spec, question_ids):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--sample', action='store_true', help='只读内置高考真题库，不使用本地学情')
     args = parse_args(ap=parser)
+    if args.sample and args.student:
+        parser.error('--sample 不能读取学生历史，请去掉 --student')
+    if not args.sample and not DB.is_file():
+        parser.error('未找到根目录题库。加 --sample 体验高考真题，或按 README 安装完整数据包。')
     semantic_meta = {} if args.semantic is not None else None
-    with closing(connect(readonly=True)) as db:
+    with closing(connect(readonly=True, root=SAMPLE_ROOT if args.sample else None)) as db:
         db.execute('BEGIN')
         try:
             total, rows, summary = query(db, args, semantic_meta=semantic_meta)

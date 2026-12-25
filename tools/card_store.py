@@ -19,18 +19,18 @@ def provenance(card):
     return value
 
 
-def card_directory(ident):
+def card_directory(ident, *, root=None):
     if not CARD_ID.fullmatch(ident):
         raise ValueError(f'无效题卡 ID：{ident}')
-    directory = ROOT / 'cards' / ident
+    directory = (root or ROOT) / 'cards' / ident
     if directory.resolve() != directory:
         raise ValueError(f'题卡目录不能使用重定向：{directory}')
     return directory
 
 
-def read_card(ident, relpath):
-    folder = card_directory(ident)
-    path = (ROOT / relpath).resolve(strict=True)
+def read_card(ident, relpath, *, root=None):
+    folder = card_directory(ident, root=root)
+    path = ((root or ROOT) / relpath).resolve(strict=True)
     if not path.is_relative_to(folder) or path.name != 'card.json':
         raise ValueError(f'题卡地址越界：{path}')
     card = json.loads(path.read_text(encoding='utf-8'))
@@ -67,3 +67,13 @@ def install_revision(card):
     else:
         atomic_json(target, card)
     return target.relative_to(ROOT).as_posix()
+
+
+def corrected_identities(db):
+    """Map revised content to its original immutable ID and intake hash."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='question_content_aliases'").fetchone():
+        return {}
+    return {key: (ident, original) for key, ident, original in db.execute("""
+        SELECT a.content_hash,q.id,q.content_hash FROM question_content_aliases a
+        JOIN questions q ON q.id=a.question_id WHERE q.status='ready'
+    """)}
