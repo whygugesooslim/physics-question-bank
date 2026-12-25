@@ -1,0 +1,299 @@
+"""Build the local SQLite semantic index and score queries with FTS5 or Python BM25."""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import closing
+from hashlib import sha256
+import json
+from math import log
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+from tempfile import mkstemp
+from time import perf_counter
+from unicodedata import normalize
+
+from card_store import read_card
+from init_db import DB, ROOT, connect
+from profile_rules import get_active_rubric_version
+
+INDEX = DB.with_name('semantic_index.sqlite3')
+VOCAB = ROOT / 'config/concepts.json'
+TOKENIZER_VERSION = 'han-bigram-v2'
+FIELDS = ('controlled_terms', 'key_move', 'facts', 'stem_text', 'options_text')
+WEIGHTS = (6.0, 3.0, 2.0, 1.0, 0.7)
+CONTROLLED_BOOST = 5.0
+FIELD_SQL = ', '.join(FIELDS)
+HAN = re.compile(r'([\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]+)')
+SINGLE_HAN = frozenset('力功热熵压能波光熔核')
+OTHER_TOKENS = re.compile(r'\d+(?:\.\d+)?|[^\W\d_]+|[=+\-±×÷*/^%<>≤≥≈≠√∝°·]')
+SYMBOLS = str.maketrans({'−': '-', '–': '-'})
+OPTION_MARK = re.compile(r'(?<!\S)([A-HＡ-Ｈ])[ \t]*[.．、](?!\d)')
+
+
+def normalized(text):
+    return normalize('NFKC', text).lower().translate(SYMBOLS)
+
+
+def bigrams(text):
+    """Tokenize both index fields and queries into unicode61-compatible words."""
+    for index, chunk in enumerate(HAN.split(normalized(text))):
+        if index % 2:
+            yield from (a + b for a, b in zip(chunk, chunk[1:]))
+            yield from (char for char in chunk if char in SINGLE_HAN)
+        else:
+            for match in OTHER_TOKENS.finditer(chunk):
+                token = match[0]
+                if not token.isalnum() and '.' not in token:
+                    yield f'sym{ord(token):x}'
+                else:
+                    yield token.replace('.', 'd')
+
+
+def fts5_available():
+    try:
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("CREATE VIRTUAL TABLE probe USING fts5(body, tokenize='unicode61')")
+            db.execute("INSERT INTO probe VALUES ('动量')")
+            return db.execute("SELECT bm25(probe) FROM probe WHERE probe MATCH '动量'").fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def labels(item):
+    return (item['name'], *item['aliases'])
+
+
+def expand_query(description, tokens, vocabulary):
+    normalized_query = normalized(description)
+    controlled = set()
+    expanded = dict.fromkeys(tokens)
+    for item in vocabulary:
+        for label in labels(item):
+            term = normalized(label).strip()
+            if not term:
+                continue
+            left = r'(?<![a-z0-9])' if term[0].isascii() and term[0].isalnum() else ''
+            right = r'(?![a-z0-9])' if term[-1].isascii() and term[-1].isalnum() else ''
+            if re.search(left + re.escape(term) + right, normalized_query):
+                controlled.add(item['id'])
+                expanded.update(dict.fromkeys(bigrams(item['name'])))
+                break
+    return tuple(expanded), controlled
+
+
+def strip_options(text):
+    matches = list(OPTION_MARK.finditer(text))
+    for i, (first, second) in enumerate(zip(matches, matches[1:])):
+        if normalize('NFKC', first[1] + second[1]) != 'AB':
+            continue
+        ends = [mark.start() for mark in matches[i+1:]] + [len(text)]
+        options = (text[mark.end():end].strip() for mark, end in zip(matches[i:], ends))
+        return text[:first.start()].rstrip(), ' '.join(options)
+    return text, ''
+
+
+def block_text(block):
+    def runs_text(runs):
+        return ''.join(run.get('value', run.get('text', '')) for run in runs
+                       if run['kind'] in ('text', 'omml'))
+
+    if block['kind'] == 'paragraph':
+        return runs_text(block['runs'])
+    return ' '.join(runs_text(runs) for row in block['rows'] for cell in row for runs in cell)
+
+
+def option_text(row):
+    stem, inline = strip_options(row['stem_text'])
+    try:
+        card = read_card(row['id'], row['card_relpath'])
+    except FileNotFoundError:
+        return stem, inline
+    options = [block_text(block) for section in (card, *card.get('parts', ()))
+               for option in section.get('options', ()) for block in option['blocks']]
+    return stem, ' '.join(options).strip() or inline
+
+
+def concept_rows(db):
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='question_concepts'").fetchone():
+        yield from db.execute('SELECT question_id, concept_id FROM question_concepts ORDER BY 1, 2')
+
+
+def question_rows(db, rubric_version):
+    return db.execute("""
+        SELECT q.id, q.card_relpath, q.stem_text, coalesce(p.key_move, '') AS key_move,
+               coalesce(p.facts, '') AS facts
+        FROM questions q LEFT JOIN question_profiles p
+          ON p.question_id=q.id AND p.part_id='' AND p.rubric_version=? AND p.overall_level IS NOT NULL
+        ORDER BY q.id
+    """, (rubric_version,))
+
+
+def document_rows(db, vocabulary, *, rubric_version):
+    terms = {item['id']: ' '.join(' '.join(bigrams(label)) for label in labels(item)) for item in vocabulary}
+    linked = defaultdict(list)
+    for ident, term in concept_rows(db):
+        if term in terms:
+            linked[ident].append(terms[term])
+    for row in question_rows(db, rubric_version):
+        stem, options = option_text(row)
+        yield (row['id'], ' '.join(linked.get(row['id'], ())),
+               *(' '.join(bigrams(value)) for value in (row['key_move'], row['facts'], stem, options)))
+
+
+def corpus_digest(db, rubric_version):
+    """Fingerprint the indexed inputs under the caller's read snapshot."""
+    digest = sha256(rubric_version.encode('utf-8'))
+    for row in concept_rows(db):
+        digest.update(json.dumps(tuple(row), ensure_ascii=False).encode('utf-8') + b'\n')
+    digest.update(b'\n')
+    # Published changes to card text/options use a new content-addressed path.
+    for row in question_rows(db, rubric_version):
+        digest.update(json.dumps(tuple(row), ensure_ascii=False).encode('utf-8') + b'\n')
+    return digest.hexdigest()
+
+
+def build_index():
+    started = perf_counter()
+    raw_vocab = VOCAB.read_bytes()
+    vocabulary = json.loads(raw_vocab)['items']
+    has_fts = fts5_available()
+    descriptor, temporary = mkstemp(dir=INDEX.parent, prefix='.semantic-index-', suffix='.sqlite3')
+    os.close(descriptor)
+    temporary = Path(temporary)
+    try:
+        with closing(connect(readonly=True)) as source, closing(sqlite3.connect(temporary)) as target, target:
+            source.execute('BEGIN')
+            rubric = get_active_rubric_version(source)
+            before = corpus_digest(source, rubric)
+            count = source.execute('SELECT count(*) FROM questions').fetchone()[0]
+            target.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            target.execute('CREATE TABLE semantic_documents (question_id TEXT NOT NULL UNIQUE, ' +
+                           ', '.join(f'{name} TEXT NOT NULL' for name in FIELDS) + ')')
+            target.executemany(f'INSERT INTO semantic_documents (question_id, {FIELD_SQL}) VALUES (?,?,?,?,?,?)',
+                               document_rows(source, vocabulary, rubric_version=rubric))
+            meta = dict(corpus_sha256=before, source_rows=count, vocabulary_sha256=sha256(raw_vocab).hexdigest(),
+                        tokenizer_version=TOKENIZER_VERSION, fts5=has_fts)
+            target.executemany('INSERT INTO metadata VALUES (?,?)',
+                               ((key, json.dumps(value)) for key, value in meta.items()))
+            if has_fts:
+                target.execute(f"""CREATE VIRTUAL TABLE semantic_fts USING fts5(
+                    {FIELD_SQL}, content='semantic_documents', tokenize='unicode61 remove_diacritics 0')""")
+                target.execute("INSERT INTO semantic_fts(semantic_fts) VALUES ('rebuild')")
+                target.execute("INSERT INTO semantic_fts(semantic_fts, rank) VALUES ('integrity-check',1)")
+            if (target.execute('SELECT count(*) FROM semantic_documents').fetchone()[0] != count
+                    or target.execute('PRAGMA quick_check').fetchall() != [('ok',)]):
+                raise ValueError('旁路索引行数或完整性校验失败')
+        with closing(connect(readonly=True)) as source:
+            source.execute('BEGIN')
+            if corpus_digest(source, get_active_rubric_version(source)) != before or VOCAB.read_bytes() != raw_vocab:
+                raise ValueError('构建期间检索语料或词表有更新，请重新构建')
+        os.replace(temporary, INDEX)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return dict(meta, index=str(INDEX), bytes=INDEX.stat().st_size, seconds=round(perf_counter() - started, 3))
+
+
+def python_bm25(documents, query_terms):
+    """Score normalized fields with the same corpus statistics and weights as FTS5."""
+    wanted = set(query_terms)
+    hit_counts = Counter()
+    matches = {}
+    total_length = count = 0
+    for ident, *fields in documents:
+        length = 0
+        hits = Counter()
+        for field, weight in zip(fields, WEIGHTS):
+            tokens = field.split()
+            length += len(tokens)
+            for token in tokens:
+                if token in wanted:
+                    hits[token] += weight
+        total_length += length
+        count += 1
+        if hits:
+            matches[ident] = length, hits
+            hit_counts.update(hits.keys())
+    if not matches:
+        return {}
+    average = total_length/count
+    idf = {token: max(log((count - hits + .5)/(hits + .5)), 1e-6) for token, hits in hit_counts.items()}
+    return {ident: sum(idf[token] * frequency * 2.2 / (frequency + 1.2 * (.25 + .75 * length/average))
+                       for token, frequency in hits.items())
+            for ident, (length, hits) in matches.items()}
+
+
+def lexical_scores(db, raw_vocab, vocabulary, tokens, *, rubric_version):
+    fallback = '已通过 PHYSICS_SEMANTIC_FORCE_PYTHON=1 强制降级' if (
+        os.environ.get('PHYSICS_SEMANTIC_FORCE_PYTHON') == '1') else ''
+    path = db.execute('PRAGMA database_list').fetchone()[2]
+    if path and INDEX.is_file():
+        try:
+            with closing(sqlite3.connect(INDEX.as_uri() + '?mode=ro', uri=True)) as index:
+                index.execute('BEGIN')
+                meta = {key: json.loads(value) for key, value in index.execute('SELECT key,value FROM metadata')}
+                if (meta.get('tokenizer_version') != TOKENIZER_VERSION
+                        or meta.get('vocabulary_sha256') != sha256(raw_vocab).hexdigest()
+                        or not meta.get('corpus_sha256')
+                        or meta['corpus_sha256'] != corpus_digest(db, rubric_version)):
+                    raise ValueError('旁路索引已过期或检索语料不同')
+                if not fallback and meta.get('fts5'):
+                    expression = ' OR '.join(f'"{token}"' for token in tokens)
+                    weights = ', '.join(map(str, WEIGHTS))
+                    try:
+                        return {ident: -score for ident, score in index.execute(f"""
+                            SELECT d.question_id, bm25(semantic_fts, {weights})
+                            FROM semantic_fts JOIN semantic_documents d ON d.rowid=semantic_fts.rowid
+                            WHERE semantic_fts MATCH ?
+                        """, (expression,))}
+                    except sqlite3.OperationalError as exc:
+                        fallback = f'SQLite FTS5 无法查询（{exc}）'
+                print(f"语义检索 · {fallback or '旁路索引未启用 SQLite FTS5'}，使用纯 Python bigram BM25",
+                      file=sys.stderr)
+                return python_bm25(index.execute(f'SELECT question_id, {FIELD_SQL} FROM semantic_documents'), tokens)
+        except (OSError, ValueError, sqlite3.DatabaseError) as exc:
+            reason = f'旁路索引不可用（{exc}）'
+    else:
+        reason = '旁路索引未构建'
+    print(f'语义检索 · {reason}，读取当前主库与活跃题卡，使用纯 Python bigram BM25',
+          file=sys.stderr)
+    return python_bm25(document_rows(db, vocabulary, rubric_version=rubric_version), tokens)
+
+
+def semantic_scores(db, description, has_concepts, *, rubric_version=None):
+    tokens = tuple(bigrams(description))
+    if not tokens:
+        return None
+    raw_vocab = VOCAB.read_bytes()
+    vocabulary = json.loads(raw_vocab)['items']
+    tokens, controlled = expand_query(description, tokens, vocabulary)
+    db.execute('SAVEPOINT semantic_read')
+    try:
+        rubric = get_active_rubric_version(db) if rubric_version is None else rubric_version
+        scores = lexical_scores(db, raw_vocab, vocabulary, tokens, rubric_version=rubric)
+        if controlled and has_concepts:
+            for ident, count in db.execute("""
+                SELECT question_id, count(*) FROM question_concepts
+                WHERE concept_id IN (SELECT value FROM json_each(?)) GROUP BY question_id
+            """, (json.dumps(sorted(controlled)),)):
+                scores[ident] = scores.get(ident, 0.0) + CONTROLLED_BOOST * count
+    finally:
+        db.execute('RELEASE semantic_read')
+    return scores
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args()
+    try:
+        result = build_index()
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        parser.exit(1, f'构建语义索引失败 · {exc}\n')
+    if not result['fts5']:
+        print('SQLite FTS5 不可用，已构建词元缓存，查询将使用纯 Python bigram BM25', file=sys.stderr)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,102 @@
+"""Exercise same-body scan submissions using an in-memory bank and private cards."""
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'tools'))
+import card_store
+import init_db
+import merge_vision_cards as vision
+
+FIXTURE = ROOT/'tests/fixtures/vision'
+TEMPLATE = json.loads((FIXTURE/'mock_profiles_and_transcripts.jsonl').read_text(encoding='utf-8').splitlines()[0])
+PROFILE = dict(TEMPLATE['profile'], rubric_version='4d-v2', overall_level='L2')
+
+
+def submission(source, answer='B', *, profile=PROFILE, **kwargs):
+    return dict(TEMPLATE, source_asset_id=source, answer_paragraphs=[answer], profile=profile, **kwargs)
+
+
+def record(source):
+    return dict(id=source, pool='03', number=1, question_images=[{'path':'question.png'}],
+                solution_images=[{'path':'solution.png'}])
+
+
+def run(db, *rows, repair=False):
+    groups = {row['source_asset_id']: [row] for row in rows}
+    records = {source: record(source) for source in groups}
+    with db:
+        result = vision.merge(db, groups, records, set(records), FIXTURE/'scans',
+                              expected_version='4d-v2', repair_formulas=repair)
+    assert [r['source_asset_id'] for r in result] == list(groups)
+    return result
+
+
+def exercise(db, root):
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA foreign_keys=ON')
+    db.executescript(init_db.SCHEMA)
+    db.execute(init_db.BANK_META)
+    db.execute("INSERT INTO bank_meta VALUES('active_rubric_version','4d-v2')")
+    db.commit()
+
+    def snapshot():
+        return [tuple(map(tuple, db.execute(f'SELECT * FROM {table} ORDER BY 1,2,3')))
+                for table in ('questions', 'question_profiles', 'question_sources')]
+
+    initial = snapshot()
+    for first, second in [('B', 'A'), ('A', 'B')]:
+        results = run(db, submission('a', first), submission('b', second))
+        assert all(r['outcome'] == 'needs_review' and '同题标准答案冲突' in r['issues'] for r in results)
+        assert snapshot() == initial and not list((root/'cards').iterdir())
+    results = run(db, submission('a', 'A', profile=None), submission('b'))
+    assert all(r['outcome'] == 'needs_review' for r in results) and snapshot() == initial
+    results = run(db, submission('a', profile=None), submission('b', profile=TEMPLATE['profile']))
+    assert all(r['outcome'] == 'needs_review' and 'PROFILE_' in r['issues'][0] for r in results)
+    assert snapshot() == initial
+
+    results = run(db, submission('a', profile=None), submission('b'), submission('c'))
+    assert [r['outcome'] for r in results] == ['deduplicated', 'ready', 'deduplicated']
+    ident, = {r['question_id'] for r in results}
+    path = root/'cards'/ident/'card.json'
+    before = path.read_bytes()
+    issued = snapshot()
+    assert list(map(len, issued)) == [1, 1, 3]
+    assert run(db, submission('b', profile=None))[0]['outcome'] == 'already_attached'
+    assert run(db, submission('d', 'A'))[0]['outcome'] == 'needs_review'
+    results = run(db, submission('d'), submission('e', 'A'))
+    assert all(r['outcome'] == 'needs_review' for r in results)
+    assert snapshot() == issued and path.read_bytes() == before
+
+    # A corrected source must not move until its entire new group agrees.
+    source = 'legacy'
+    broken = submission(source, stem_paragraphs=['旧题公式 $x'])
+    old, assets, _, _ = vision.build_card(record(source), [broken], init_db.config(), FIXTURE/'scans', '4d-v2')
+    assert old['status'] == 'incomplete' and any('公式待核' in issue for issue in old['issues'])
+    with db:
+        vision.materialize_family(old, versioned=True, assets=assets, db=db)
+        vision.publish(old, assets)
+        vision.insert_card(db, old)
+        vision.record_source(db, old)
+    pending = snapshot()
+    assert run(db, submission(source, profile=None), repair=True)[0]['outcome'] == 'needs_review'
+    results = run(db, submission(source), submission('conflict', 'A'), repair=True)
+    assert all(r['outcome'] == 'needs_review' for r in results) and snapshot() == pending
+    assert run(db, submission(source), repair=True)[0]['outcome'] == 'deduplicated'
+    assert db.execute('SELECT question_id FROM question_sources WHERE source_file=?',
+                      (old['source']['source_file'],)).fetchone()[0] == ident
+    assert path.read_bytes() == before and not db.execute('PRAGMA foreign_key_check').fetchall()
+
+
+if __name__ == '__main__':
+    with TemporaryDirectory() as folder, closing(sqlite3.connect(':memory:')) as connection:
+        root = Path(folder).resolve()
+        (root/'cards').mkdir()
+        with patch.object(card_store, 'ROOT', root), patch.object(vision, 'ROOT', root):
+            exercise(connection, root)
+    print('视觉合并通过同题冲突、出处复用、画像门禁和公式修复检查')

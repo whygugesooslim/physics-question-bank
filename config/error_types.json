@@ -1,0 +1,10 @@
+{
+  "concept": "概念判断",
+  "model": "模型识别",
+  "process": "过程或受力分析",
+  "information": "信息读取",
+  "calculation": "数学运算",
+  "experiment": "实验操作",
+  "omission": "漏选或分类遗漏",
+  "unknown": "错因未知"
+}

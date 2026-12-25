@@ -1,0 +1,69 @@
+"""File revisions for the SQLite-indexed cards."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+from init_db import ROOT, json_line
+
+CARD_ID = re.compile(r'Q[0-9a-f]{24}')
+SOLUTION_SOURCES = frozenset(('official', 'ai_verified', 'missing'))
+
+
+def provenance(card):
+    value = card.get('solution_source', 'official' if card.get('solution') else 'missing')
+    if value not in SOLUTION_SOURCES or (value == 'missing') == bool(card.get('solution')):
+        raise ValueError(f"{card['id']} 的解析出处与解析正文不一致")
+    return value
+
+
+def card_directory(ident):
+    if not CARD_ID.fullmatch(ident):
+        raise ValueError(f'无效题卡 ID：{ident}')
+    directory = ROOT / 'cards' / ident
+    if directory.resolve() != directory:
+        raise ValueError(f'题卡目录不能使用重定向：{directory}')
+    return directory
+
+
+def read_card(ident, relpath):
+    folder = card_directory(ident)
+    path = (ROOT / relpath).resolve(strict=True)
+    if not path.is_relative_to(folder) or path.name != 'card.json':
+        raise ValueError(f'题卡地址越界：{path}')
+    card = json.loads(path.read_text(encoding='utf-8'))
+    if card['id'] != ident:
+        raise ValueError(f'题卡内容和索引 ID 不一致：{path}')
+    return card
+
+
+def atomic_json(path, card):
+    raw = (json_line(card) + '\n').encode()
+    descriptor, temp = tempfile.mkstemp(dir=path.parent, prefix='.card-', suffix='.tmp')
+    try:
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def install_revision(card):
+    """Write immutable content before SQLite switches its active card pointer."""
+    folder = card_directory(card['id'])
+    key = hashlib.sha256(json_line(card).encode()).hexdigest()
+    directory = folder / 'revisions' / key
+    if not directory.resolve().is_relative_to(folder):
+        raise ValueError(f'题卡修订目录越界：{directory}')
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / 'card.json'
+    if target.exists():
+        if json.loads(target.read_text(encoding='utf-8')) != card:
+            raise ValueError(f'题卡修订内容不一致：{target}')
+    else:
+        atomic_json(target, card)
+    return target.relative_to(ROOT).as_posix()

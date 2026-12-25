@@ -1,0 +1,11 @@
+{
+  "groups": [
+    {
+      "id": "demo",
+      "decision": "单栏配套可拆",
+      "expected": 3,
+      "question": "example/questions.pdf",
+      "answer": "example/answers.pdf"
+    }
+  ]
+}

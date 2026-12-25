@@ -1,0 +1,9 @@
+{
+  "points": [4, 4, 4, 4, 4, 4, 4, 6, 6, 6, null, null, null, null, null],
+  "points_note": "示例分值，未核实的题位留空。请按自己的卷面调整。",
+  "papers": {
+    "2024": {"edition": "示例", "source_file": "example/2024.docx"},
+    "2025": {"edition": "示例", "source_file": "example/2025.docx"},
+    "2026": {"edition": "示例", "source_file": "example/2026.docx"}
+  }
+}

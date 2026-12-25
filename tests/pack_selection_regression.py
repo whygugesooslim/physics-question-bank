@@ -1,0 +1,371 @@
+"""D2 milestone checks against a disposable bank, cards, and practice packs."""
+from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import date
+from hashlib import sha256
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from docx import Document
+import pymupdf
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+
+import card_store
+import build_exam
+import check_pack
+import init_db
+from pack_lock import digest, lock_digest, read_lock, validated_snapshot
+from profile_rules import V1, V2, level_v2
+
+
+STUDENT = '测试_虚构学生'
+PNG = bytes.fromhex('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
+                    '0000000b49444154789c636000020000050001a5f645400000000049454e44ae426082')
+
+
+def paragraph(value):
+    return dict(kind='paragraph', runs=[dict(kind='text', value=value)])
+
+
+def profile(conn, ident, *, version=V2, math=0, unrated=False, level=None):
+    evidence = ('给定运动状态', '确定加速度', '应用运动规律')
+    score = (0, 0, 0, 0, math)
+    if unrated:
+        score = (None,) * 5
+        evidence = ('unresolved:input_missing; run_id=fixture', '', '')
+    conn.execute('''INSERT INTO question_profiles(question_id, rubric_version, info, insight,
+        integration, reasoning_load, math_load, context_role, facts, key_move, after_hint,
+        skill_tags_json, derived_tags_json, overall_level, review_status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?, 'draft')''',
+        (ident, version, *score, None if unrated else 'none', *evidence,
+         None if unrated else level or level_v2(*score)))
+
+
+def question(conn, root, number, family, *, topic='P1', status='complete', kind='计算', math=0,
+             rating=V2, image=False, year=None):
+    ident = f'Q{number:024x}'
+    folder = root / 'cards' / ident
+    folder.mkdir(parents=True)
+    stem = [paragraph(f'虚构练习 {number}')]
+    if image:
+        (folder / 'assets').mkdir()
+        (folder / 'assets' / 'diagram.png').write_bytes(PNG)
+        stem[0]['runs'].append(dict(kind='image', path='assets/diagram.png', sha256=sha256(PNG).hexdigest()))
+    content = sha256(ident.encode()).hexdigest()
+    card = dict(id=ident, family_id=family, status='ready', question_type=kind, sources=[],
+                content_hash=content, topic_code=topic, stem=stem, options=[], parts=[],
+                answer=[paragraph('答案为零')], solution=[paragraph('依据给定初态求解')])
+    card_path = folder / 'card.json'
+    card_path.write_text(json.dumps(card, ensure_ascii=False), encoding='utf-8')
+    conn.execute('''INSERT INTO questions(id, family_id, content_hash, topic_code, topic_name,
+        question_type, stem_text, has_images, has_solution, card_relpath, solution_source, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'official','ready')''',
+        (ident, family, content, topic, topic, kind, f'虚构练习 {number}', image, str(card_path.relative_to(root))))
+    conn.execute('''INSERT INTO question_concept_scopes(question_id,scope_status,required_topics_json)
+        VALUES (?,?,?)''', (ident, status, json.dumps([topic])))
+    if rating is not None:
+        profile(conn, ident, version=V1 if rating == V1 else V2, math=math,
+                unrated=rating == 'unrated', level='L5' if rating == 'invalid' else None)
+    if year:
+        conn.execute("INSERT INTO question_sources VALUES (?, '05', '虚构卷.docx', '1', ?, '广东', NULL, 1)",
+                     (ident, year))
+    return ident
+
+
+def group(name, count, ids=None, **filters):
+    if ids is not None:
+        filters['id'] = ids
+    return dict(id=name, count=count, filters=filters)
+
+
+def spec(*groups, **options):
+    return dict(schema_version=1, student=STUDENT, theme='虚构专题', pack_number='练习05',
+                allowed_topics=['P1'], family_policy='strict', sort='level_asc', seed=17,
+                groups=list(groups)) | options
+
+
+def cli(*args, code='OK'):
+    before = sha256(init_db.DB.read_bytes()).digest()
+    output = StringIO()
+    with redirect_stdout(output):
+        status = check_pack.main([str(arg) for arg in args])
+    result = json.loads(output.getvalue())
+    assert status == (0 if code == 'OK' else 1) and result['code'] == code, result
+    assert sha256(init_db.DB.read_bytes()).digest() == before
+    return result
+
+
+def run(root):
+    init_db.DB = root / 'bank.sqlite3'
+    card_store.ROOT = root
+    with closing(init_db.connect()) as conn:
+        with conn:
+            conn.executescript(init_db.SCHEMA)
+            conn.execute(init_db.BANK_META)
+            conn.execute('INSERT INTO bank_meta VALUES (?,?)', ('active_rubric_version', V2))
+            init_db.ensure_student_history_schema(conn)
+            conn.execute("INSERT INTO students(student,updated_at,history_status) VALUES (?,'fixture','complete')",
+                         (STUDENT,))
+            a = question(conn, root, 1, 'f1', year=2026)
+            b = question(conn, root, 2, 'f2', math=1, image=True)
+            sibling = question(conn, root, 3, 'f1', math=2)
+            replacement = question(conn, root, 4, 'f3', math=1)
+            outside = question(conn, root, 5, 'f4', topic='P2')
+            difficult = question(conn, root, 6, 'f5', math=2)
+            unverified = question(conn, root, 7, 'f6', status='partial')
+            missing = question(conn, root, 8, 'f7', rating=None)
+            v1_only = question(conn, root, 9, 'f8', rating=V1)
+            null = question(conn, root, 10, 'f9', rating='unrated')
+            invalid = question(conn, root, 11, 'f10', rating='invalid')
+            used = question(conn, root, 12, 'old')
+            repeat_a = question(conn, root, 13, 'old')
+            repeat_b = question(conn, root, 14, 'old')
+            result_used = question(conn, root, 15, 'old')
+            old_null = question(conn, root, 16, 'old-null', rating='unrated')
+            for n in range(100, 205):
+                question(conn, root, n, 'paged', kind='实验')
+            late = question(conn, root, 205, 'late', kind='实验', math=2)
+            conn.executemany('INSERT INTO student_history(student,question_id,pack_number,theme) VALUES (?,?,?,?)',
+                             [(STUDENT, ident, '旧包', '虚构历史') for ident in (used, old_null)])
+            conn.execute('''INSERT INTO student_results(student,paper_number,question_id,score,max_score,
+                status,error_reason,reviewed,recorded_at) VALUES (?,?,?,0,1,'wrong','',0,'fixture')''',
+                (STUDENT, '虚构校内卷', result_used))
+
+        def build(raw, name, code='OK', *, options=()):
+            request = root / 'spec.json'
+            request.write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+            response = cli('--spec', request, '--out', root / name, *options, code=code)
+            if code == 'OK':
+                return read_lock(Path(response['lock']))
+            assert not (root / name).exists()
+            return response
+
+        def order(lock):
+            return [item['question_id'] for item in lock['ordered_items']]
+
+        wide = group('wide', 1, [a, b, replacement, outside, difficult, unverified], math_max=1)
+        narrow = group('narrow', 1, [a])
+        original = build(spec(wide, narrow), 'original')
+        # A ranks before the harder wide-only candidate, forcing a reassignment.
+        greedy_wide = group('wide', 1, [a, difficult])
+        assert order(build(spec(greedy_wide, narrow), 'greedy')) == [difficult, a]
+        assert order(original)[1] == a
+        # Under strict matching A and its sibling cannot share the family capacity.
+        # Retaining the sibling as a candidate makes [B, sibling] feasible.
+        representative = build(spec(group('left', 1, [a, b]), group('right', 1, [sibling])), 'representative')
+        assert order(representative) == [b, sibling]
+        paged = build(spec(group('experiment', 2, question_types=['实验'])), 'paged')
+        assert order(paged)[-1] == late and len(order(paged)) == 2
+
+        shared = build(spec(group('left', 1, [a, sibling], year_min=2026),
+                            group('right', 1, [a, sibling], year_min=2026)), 'shared', 'PACK_SHORTAGE')
+        assert shared['maximum_fill'] == 1
+        assert {item['code'] for item in shared['binding_constraints']} == {'SHARED_CAPACITY'}
+        assert shared['relaxation_trials'] == []
+        profile_gap = build(spec(group('gaps', 1, [null, v1_only, missing, invalid, unverified])),
+                            'profiles', 'PACK_SHORTAGE')
+        assert profile_gap['maximum_fill'] == 0
+        assert 'profile_availability' not in profile_gap
+        assert profile_gap['candidate_counts']['gaps']['scope_summary']['unverified'] == 1
+        best_effort = build(spec(group('scope', 1, [unverified, outside]),
+                                 scope_mode='best-effort'), 'best-effort')
+        assert order(best_effort) == [unverified]
+        assert best_effort['resolved_spec']['scope_mode'] == 'best-effort'
+        build(spec(group('scope', 1, [outside]), scope_mode='best-effort'), 'outside', 'PACK_SHORTAGE')
+
+        no_scope = spec(narrow)
+        del no_scope['allowed_topics']
+        build(no_scope, 'no-scope', 'SCOPE_REQUIRED')
+        build({'question_type_counts': {'计算': 2}, 'level_counts': {'L1': 2}},
+              'margins', 'SPEC_REQUIRES_JOINT_GROUPS')
+        build(spec(group('unknown', 1, [a], misspelled=True)), 'bad-filter', 'SPEC_INVALID')
+        build(spec(narrow, up_to='P2'), 'conflicting-scope', 'SPEC_INVALID')
+
+        # P1 remains unknown and may be declared, P2 is subsequently recorded as not taught.
+        check_pack.freeze_manual(conn, [a], root/'prior', theme='换题范围', student=STUDENT,
+                                 pack_number='06', scope={'allowed_topics': ['P1', 'P2']})
+        with conn:
+            init_db.ensure_student_schema(conn)
+            conn.execute("""INSERT INTO student_events
+                          (event_id,student,occurred_at,kind,source,raw_text,created_at)
+                          VALUES ('progress',?,'2025-01-01','note','manual','未授','2025-01-01')""", (STUDENT,))
+            conn.execute("""INSERT INTO student_progress (student,topic_code,status,event_id)
+                          VALUES (?,'P2','not_taught','progress')""", (STUDENT,))
+        explicit = spec(group('mixed', 1, [outside, a]), allowed_topics=['P1', 'P2'])
+        for name, request in (('explicit', explicit), ('prefix', dict(explicit, up_to='P2'))):
+            if name == 'prefix':
+                del request['allowed_topics']
+            mixed = build(request, name)
+            assert order(mixed) == [a]
+            assert mixed['resolved_spec']['allowed_topics'] == ['P1']
+            assert mixed['resolved_spec']['scope_basis'] == {'source': 'explicit', 'not_taught': ['P2']}
+        denied = build(dict(explicit, allowed_topics=['P2'], scope_mode='best-effort'),
+                       'denied', 'OUT_OF_SCOPE')
+        assert denied['not_taught'] == ['P2']
+        rejected = cli('--lock', root/'prior/pack_lock.json', '--swap', f'1={outside}',
+                       '--out', root/'bad-swap', code='SWAP_INVALID')
+        assert rejected['invalid_positions'][0]['code'] == 'OUT_OF_SCOPE'
+        assert rejected['invalid_positions'][0]['allowed_topics'] == ['P1']
+
+        repeats = group('repeats', 2, [used, result_used, repeat_a, repeat_b])
+        strict = build(spec(repeats), 'strict', 'PACK_SHORTAGE')
+        assert strict['maximum_fill'] == 0 and strict['relaxation_trials'][0]['maximum_fill_increase'] == 2
+        with conn:
+            report = dict(report='fixture/report.json', sources={'demo': dict(unresolved_count=3, sha256='mock')})
+            conn.execute("UPDATE students SET history_status='partial',history_report=? WHERE student=?",
+                         (json.dumps(report), STUDENT))
+        partial = build(spec(repeats, family_policy='prefer_distinct'), 'partial')
+        assert partial['history_coverage']['status'] == 'partial'
+        assert partial['history_coverage']['unresolved_count'] == 3
+        assert partial['history_coverage']['policy'] == 'strict'
+        assert order(partial) and set(order(partial)) == {repeat_a, repeat_b}
+        assert cli('--lock', root/'partial/pack_lock.json')['history_note'] == '仅排除已知历史'
+        known = build(spec(repeats, family_policy='prefer_distinct', history_policy='known-only'), 'known')
+        known_cli = build(spec(repeats, family_policy='prefer_distinct', history_policy='strict'), 'known-cli',
+                          options=('--history-policy', 'known-only'))
+        assert known_cli['resolved_spec'] == known['resolved_spec']
+        assert order(known_cli) == order(known)
+        assert set(order(known)) == {repeat_a, repeat_b}
+        assert known['family_reuse'] == dict(second_pass=True, historical_families={'old': 2}, historical_count=2,
+                                             repeated_families={'old': 1}, repeated_count=1)
+        assert known['history_coverage']['sources'] == report['sources']
+        assert cli('--lock', root/'known/pack_lock.json')['history_note'] == '仅排除已知历史'
+        with conn:
+            conn.execute("UPDATE students SET history_status='complete',history_report='{}' WHERE student=?",
+                         (STUDENT,))
+        assert {row[0] for row in conn.execute('SELECT question_id FROM student_history')} == {used, old_null}
+
+        original_dir = root/'original'
+        old_path = original_dir/'pack_lock.json'
+
+        def draft(*args, success=True):
+            stdout, stderr = StringIO(), StringIO()
+            argv = ['build_exam.py', *map(str, args)]
+            with patch.object(sys, 'argv', argv), redirect_stdout(stdout), redirect_stderr(stderr):
+                try:
+                    build_exam.main()
+                except SystemExit as exc:
+                    assert not success and exc.code == 1, stderr.getvalue()
+                    return stderr.getvalue()
+            assert success, stdout.getvalue()
+            return json.loads(stdout.getvalue())
+
+        draft_spec = root/'draft.json'
+        draft_spec.write_text(json.dumps(spec(wide, narrow), ensure_ascii=False), encoding='utf-8')
+        with patch.object(build_exam, 'ROOT', root):
+            result = draft('--spec', draft_spec)
+        one_step_dir = Path(result['output'])
+        assert one_step_dir == root/'交付/_出卷工作稿'/STUDENT/f"刷题包_05_{date.today().strftime('%Y%m%d')}"
+        assert result['pack_number'] == '练习05' and result['number'] == '05'
+        one_step, _ = validated_snapshot(result['lock'])
+        assert one_step['ordered_items'] == original['ordered_items']
+        assert result['ids'] == order(original) and result['recorded'] is False
+        assert Path(result['audit']).is_file()
+        # A pre-number lock has only the original text ID, e.g. 练习05.
+        original['resolved_spec']['rendering'].pop('number')
+        original['spec_hash'] = digest(original['resolved_spec'])
+        original['lock_hash'] = lock_digest(original)
+        old_path.write_text(json.dumps(original, ensure_ascii=False), encoding='utf-8')
+        rendered = draft('--lock', old_path)
+        assert (rendered['ids'], rendered['editions'], rendered['recorded']) == (
+            result['ids'], result['editions'], False)
+        for edition in build_exam.EXAM_EDITIONS.values():
+            word = f'{edition}.docx'
+            texts = [p.text for p in Document(one_step_dir/word).paragraphs]
+            assert texts[0] == '刷题包 05'
+            assert texts == [p.text for p in Document(original_dir/word).paragraphs]
+            assert all(f'虚构练习 {int(ident[1:], 16)}' in texts for ident in result['ids']), texts
+            pdf = f'{edition}.pdf'
+            with pymupdf.open(one_step_dir/pdf) as combined, pymupdf.open(original_dir/pdf) as separate:
+                assert [page.get_text() for page in combined] == [page.get_text() for page in separate]
+        assert {row[0] for row in conn.execute('SELECT question_id FROM student_history')} == {used, old_null}
+
+        numbered = root/'numbered.json'
+        numbered.write_text(json.dumps(dict(explicit, kind='诊断卷', number=7)), encoding='utf-8')
+        with patch.object(build_exam, 'ROOT', root):
+            display = draft('--spec', numbered)
+        assert Path(display['output']).name == f"诊断卷_07_{date.today().strftime('%Y%m%d')}"
+        assert display['excluded_not_taught'] == ['P2']
+        assert read_lock(display['lock'])['resolved_spec']['rendering']['number'] == 7
+        for report in (display, draft('--lock', display['lock'], '--output-dir', root/'reprint')):
+            assert report['number'] == 7 and report['pack_number'] == '练习05'
+            for edition in build_exam.EXAM_EDITIONS.values():
+                assert Document(Path(report['output'])/f'{edition}.docx').paragraphs[0].text == '诊断卷 07'
+
+        failed_dir = root/'failed-draft'
+        failure = draft('--spec', draft_spec, '--output-dir', failed_dir,
+                        '--soffice', root/'missing-libreoffice', success=False)
+        assert 'missing-libreoffice' in failure
+        failed_lock, _ = validated_snapshot(failed_dir/'pack_lock.json')
+        assert failed_lock['ordered_items'] == original['ordered_items']
+        assert not (failed_dir/'layout_audit.json').exists()
+
+        def swap(value, code='SWAP_INVALID', *, base=old_path):
+            return cli('--lock', base, '--swap', value, '--out', root/'new', code=code)
+
+        for ident, reason in ((outside, 'OUT_OF_SCOPE'), (a, 'DUPLICATE_QUESTION'),
+                              (difficult, 'GROUP_FILTER_MISMATCH')):
+            errors = swap(f'1={ident}')['invalid_positions']
+            assert any(item['position'] == (2 if ident == a else 1) and item['code'] == reason for item in errors), errors
+        assert swap(f'8={a}', 'SWAP_POSITION_INVALID')['position'] == 8
+
+        # Preserve the real image-bearing locked card before moving its directory.
+        image_path = root/'representative/pack_lock.json'
+        image_lock, items = validated_snapshot(image_path)
+        frozen = items[0][1]/'assets/diagram.png'
+        live = root/'cards'/b/'assets/diagram.png'
+        assert frozen.read_bytes() == PNG and frozen.stat().st_ino != live.stat().st_ino
+        live.write_bytes(b'fixture source changed')
+        assert validated_snapshot(image_path)[0] == image_lock
+        frozen.write_bytes(b'fixture snapshot changed')
+        assert cli('--lock', image_path, code='SNAPSHOT_INVALID')['position'] == 1
+        frozen.write_bytes(PNG)
+        (root/'representative').rename(root/'moved')
+        assert cli('--lock', root/'moved/pack_lock.json')['lock_hash'] == image_lock['lock_hash']
+        live.write_bytes(PNG)
+        assert lock_digest(original | {'layout_audit': {'path': '/tmp/audit'}, 'generated_at': 'fixture'}) == original['lock_hash']
+        changed = original | {'ordered_items': [original['ordered_items'][0] | {'family_id': 'edited'},
+                                                 original['ordered_items'][1]]}
+        assert lock_digest(changed) != original['lock_hash']
+
+        chosen = next(ident for ident in (replacement, b) if ident != order(original)[0])
+        with conn:
+            conn.execute('UPDATE bank_meta SET value=? WHERE key=?', (V1, 'active_rubric_version'))
+            profile(conn, chosen, version=V1, math=1)
+        assert cli('--lock', old_path)['rubric_version'] == V2
+        errors = swap(f'1={chosen}')['invalid_positions']
+        assert [(item['position'], item['question_id'], item['code']) for item in errors] == [(2, a, 'PROFILE_MISSING')]
+        with conn:
+            profile(conn, a, version=V1)
+            conn.execute("UPDATE questions SET family_id='f1-revised' WHERE id=?", (a,))
+            conn.execute("INSERT INTO question_sources VALUES (?, '04', '补充出处.docx', '1', 2026, '广东', NULL, 1)",
+                         (a,))
+        changed_card_path = root/'cards'/a/'card.json'
+        changed_card = json.loads(changed_card_path.read_text(encoding='utf-8'))
+        changed_card.update(family_id='f1-revised', sources=[{'source_file': '补充出处.docx'}])
+        changed_card_path.write_text(json.dumps(changed_card, ensure_ascii=False), encoding='utf-8')
+        new = read_lock(Path(swap(f'1={chosen}', 'OK')['lock']))
+        assert order(new) == [chosen, a] and new['rubric_version'] == V1
+        assert new['pack_id'] != original['pack_id'] and new['lock_hash'] != original['lock_hash']
+        assert new['spec_hash'] == original['spec_hash'] == digest(original['resolved_spec'])
+        new_last, old_last = new['ordered_items'][1], original['ordered_items'][1]
+        assert new_last['family_id'] != old_last['family_id']
+        assert new_last['card_render_digest'] == old_last['card_render_digest']
+        assert read_lock(old_path) == original
+        fields = ('pack_id', 'student', 'pack_number', 'theme', 'rubric_version', 'spec_hash', 'lock_hash')
+        with conn:
+            conn.execute('''INSERT INTO packs (pack_id, student, pack_number, theme, rubric_version,
+                spec_hash, lock_hash, lock_json, audit_json, adopted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                (*(original[key] for key in fields), old_path.read_text(encoding='utf-8'),
+                 '{"fixture":true}', '2026-01-01 00:00:00'))
+        swap(f'1={chosen}', 'PACK_ALREADY_ADOPTED')
+
+
+if __name__ == '__main__':
+    with TemporaryDirectory(prefix='pack-selection-') as temp:
+        run(Path(temp).resolve())
+    print('D2 pack selection regression passed')

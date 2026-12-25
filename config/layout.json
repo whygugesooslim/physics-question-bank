@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "page": {
+    "width_cm": 21.0,
+    "height_cm": 29.7,
+    "margin_top_cm": 1.7,
+    "margin_bottom_cm": 1.7,
+    "margin_left_cm": 2.2,
+    "margin_right_cm": 2.2,
+    "footer_distance_cm": 0.75
+  },
+  "fonts": {
+    "chinese": "Noto Serif CJK SC",
+    "chinese_fallback": "SimSun",
+    "latin": "Liberation Serif",
+    "latin_fallback": "Times New Roman",
+    "math": "DejaVu Math TeX Gyre",
+    "math_fallback": "Cambria Math"
+  },
+  "sizes_pt": {
+    "body": 11.5,
+    "title": 18,
+    "section": 13,
+    "lesson_major": 15,
+    "footer": 9,
+    "badge": 9,
+    "inline_math": 11
+  },
+  "colors": {
+    "badge": "555555",
+    "teaching_shade": "F1F3F5"
+  },
+  "paragraph": {
+    "line_spacing": 1.2,
+    "space_after_pt": 2,
+    "subtitle_space_after_pt": 9
+  },
+  "heading": {
+    "space_before_pt": 8,
+    "major_space_before_pt": 12
+  },
+  "choice": {
+    "space_before_pt": 0,
+    "space_after_pt": 1,
+    "line_spacing": 1.0,
+    "text_line_pt": 16,
+    "heading_space_before_pt": 5,
+    "pair_max_width": 17,
+    "pair_ascii_width": 0.7
+  },
+  "image": {
+    "figure_max_width_cm": 15.4,
+    "figure_max_height_cm": 4.8,
+    "figure_fallback_width_cm": 9,
+    "option_max_height_cm": 3.0,
+    "preview_inline_pt": 11.5,
+    "preview_display_pt": 25,
+    "preview_display_min_pt": 19
+  },
+  "answer_space": {
+    "default_cm": 2.5,
+    "min_cm": 1,
+    "max_cm": 18,
+    "min_visible_cm": 0.2,
+    "overflow_ratio": 0.2
+  },
+  "header": {
+    "kinds": ["刷题包", "诊断卷", "模拟卷", "教案"],
+    "title_line_pt": 20,
+    "title_space_after_pt": 0,
+    "subtitle_line_spacing": 1.0,
+    "subtitle_space_after_pt": 6,
+    "number_digits": 2,
+    "topic_min_chars": 2,
+    "topic_max_chars": 12,
+    "date_format": "%Y-%m-%d"
+  },
+  "pagination": {
+    "body_char_pt": 11.5,
+    "ascii_char_pt": 6.5,
+    "line_pt": 22,
+    "page_reserve_pt": 18
+  }
+}

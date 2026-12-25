@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "applies_to": ["gd-mock"],
+  "total_points": 100,
+  "sections": [
+    {
+      "id": "single_choice",
+      "label": "一、单项选择题",
+      "count": 7,
+      "points": 4,
+      "question_type": "单选",
+      "levels": ["L1", "L2", "L2", "L2", "L3", "L3", "L3"]
+    },
+    {
+      "id": "multiple_choice",
+      "label": "二、多项选择题",
+      "count": 3,
+      "points": 6,
+      "question_type": "多选",
+      "levels": ["L3", "L3", "L4"]
+    },
+    {
+      "id": "non_choice",
+      "label": "三、非选择题",
+      "count": 5,
+      "points": null,
+      "slots": [
+        {"position": 11, "points": 7, "task_form": "实验", "levels": ["L2", "L3"]},
+        {"position": 12, "points": 9, "task_form": "实验", "levels": ["L2", "L3"]},
+        {
+          "position": 13,
+          "points": 10,
+          "task_form": "计算",
+          "levels": ["L3"],
+          "module_pool": ["thermal", "optics", "vibration"],
+          "module_default": "random"
+        },
+        {
+          "position": 14,
+          "points": 13,
+          "task_form": "计算",
+          "levels": ["L3", "L4"],
+          "prefer_topics": ["P7"]
+        },
+        {
+          "position": 15,
+          "points": 15,
+          "task_form": "计算",
+          "levels": ["L4", "L5"],
+          "prefer_topics": ["P9", "P11"]
+        }
+      ]
+    }
+  ],
+  "module_groups": {
+    "mechanics": ["P1", "P2", "P3", "P4", "P5", "P6", "P7"],
+    "electromagnetism": ["P9", "P10", "P11", "P12", "P13"],
+    "thermal": ["P15"],
+    "optics": ["P14"],
+    "vibration": ["P8"],
+    "modern": ["P16"],
+    "experiment": ["P17"]
+  },
+  "module_aliases": {
+    "mechanics": "力学",
+    "electromagnetism": "电磁",
+    "thermal": "热学",
+    "optics": "光学",
+    "vibration": "振动",
+    "modern": "近代物理",
+    "experiment": "实验"
+  },
+  "balance": {
+    "skeleton": {
+      "label": "力学＋电磁",
+      "members": ["mechanics", "electromagnetism"],
+      "core": [71, 78],
+      "allowed": [68, 80]
+    },
+    "elective_pool": {
+      "label": "热学＋光学＋振动",
+      "members": ["thermal", "optics", "vibration"],
+      "core": [16, 21],
+      "allowed": [14, 26]
+    },
+    "modern": {
+      "label": "近代物理",
+      "members": ["modern"],
+      "core": [4, 4],
+      "allowed": [4, 6]
+    }
+  },
+  "guardrails": {
+    "mechanics": [30, 45],
+    "electromagnetism": [27, 45],
+    "thermal": [0, 12],
+    "optics": [0, 12],
+    "vibration": [0, 12],
+    "modern": [4, 6]
+  },
+  "unbounded": ["experiment"],
+  "task_form": {
+    "experiment_keywords": ["实验", "测量", "探究", "验证", "测定", "描绘"],
+    "experiment_question_types": ["计算", "填空", "实验"]
+  },
+  "enforcement": "warn"
+}
