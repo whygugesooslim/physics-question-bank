@@ -1,73 +1,75 @@
 # 高中物理题库（Physics Question Bank）
 
-面向高中物理一线教学与 AI 协作的**本地化智能题库、防超纲检索、双版排版组卷与学情闭环系统**。全部检索、核查、出卷与学情存储均在本机离线完成。
+一套给高中物理老师（以及 AI 助手）用的**本地题库、防超纲找题、一键出双版试卷和学生错题追踪工具**。所有查题、审题、排版出卷和学情记录都在你自己的电脑上离线完成，不上传任何学生数据。
 
-## 这个项目解决什么问题
+## 这个项目在解决什么问题？
 
-一线物理教师日常备课和出卷，常常被几类重复劳动卡住：
+高中物理老师平时备课、出卷，经常被几件琐碎又费时间的事卡住：
 
-- **找题慢、难度靠直觉**：题源分散在 Word、PDF 和扫描卷里，想找“重破题、少计算、带物理情境”的题往往要人工翻很久。
-- **容易不小心超纲**：一道看似力学或电磁的题，某一小问隐含了尚未学到的动量、能量或复合场知识，课上发下去才发现学生做不了。
-- **原题与变式题重复出**：同一母题换个卷名或微调数字再次出现，很难靠人工记住每个学生做过哪些同族题。
-- **Word / PDF 双版排版耗时**：手动删答案、留作答空行、维护原生公式和物理插图容易错位或漏图。
-- **错题与薄弱项难成闭环**：批改反馈和错题照片散落在聊天记录里，下次出巩固卷时很难精准接上。
+- **找题全靠翻文件夹**：题目散落在各种 Word、PDF 和扫描卷里，想找几道“需要动脑筋找切入点、但数学计算不繁琐、最好贴近生活场景”的题，往往要翻半天。
+- **一不小心就出超纲了**：一道题表面上是力学或电磁题，结果最后一小问偷偷用到了还没学的动量、能量或复合场知识，发给学生才发现根本做不了。
+- **原题和“换壳题”反复撞车**：同一道经典母题换了份试卷名字、改了两个数字又出现，靠人脑很难记住每个学生之前做过哪些类似题。
+- **学生版/答案版排版太耗精力**：手动删答案、留空白答题区、调公式大小、防漏图，一套卷子光排版就要折腾很久。
+- **错题和薄弱点接不上**：平时批改的反馈、学生拍来的错题照片散在聊天记录里，下次出巩固练习时很难精准对上号。
 
-本项目把这些问题收拢到一套本地工具链中：既可以直接通过命令行操作，也可以配合 `AGENTS.md` 交给 AI 助手用自然语言查题、核题、出卷和追踪学情。
+这个项目把上面一整套备课流程做成了本地命令行工具：你可以自己敲命令用，也可以把仓库直接交给 AI 助手（如 Codex、Antigravity、Claude Code 等），用大白话让它帮你找题、把关、排版和记错题。
 
-### 内置示例库 vs 完整题库
+### 先用内置的 279 道真题体验，满意再装 16,426 题完整库
 
-为了让你克隆仓库后不用先下载几个 GB 的数据包就能体验完整流程，仓库内置了一套精简的高考真题示例库；日常教学则通过 GitHub Releases 安装完整数据包。两套库互相独立，题数不会叠加。
+为了让你克隆仓库后不用先下载 2 个多 GB 的文件就能体验完整功能，仓库自带了一套精简的 2024 年高考真题示例库；日常教学再从 GitHub Releases 下载完整题库数据包即可。两套库互相独立，题目数量不会混在一起。
 
-| 版本 | 题目内容 | 体积与获取方式 | 适用场景 |
+| 版本 | 包含内容 | 大小与获取方式 | 适合用来做什么 |
 | --- | --- | --- | --- |
-| **内置示例库** | 2024 年高考物理真题 **279 道**（19 个考区/卷别） | 约 16.5 MB，随仓库自带 | 30 秒零门槛试用检索、防超纲筛选与双版导出 |
-| **完整题库** | 17 个高中物理板块，共 **16,426 道**结构化题卡 | 约 2.68 GB，从 [Releases (`v2.0.0`)](https://github.com/whygugesooslim/physics-question-bank/releases/tag/v2.0.0) 安装两个数据包 | 日常刷题包、专题教案、广东模拟卷与个人学情追踪 |
+| **内置示例库** | 2024 年高考物理真题 **279 道**（覆盖 19 个考区/卷别） | 约 16.5 MB，克隆仓库自带 | 30 秒体验找题、自动防超纲、同题去重和导出双版试卷 |
+| **完整题库** | 高中物理全部 17 个章节板块，共 **16,426 道**题 | 约 2.68 GB，从 [Releases (`v2.0.0`)](https://github.com/whygugesooslim/physics-question-bank/releases/tag/v2.0.0) 下载两个压缩包 | 日常刷题包、专题教案、广东模拟卷与学生个人学情管理 |
 
 ---
 
-## 核心能力一览
+## 核心功能一览
 
-### 1. 结构化题库底座与多维画像
-- **16,426 道结构化题卡**：涵盖真题、模拟卷与教辅题源，保留题干、小问、选项、标准答案、解析、出处与原生公式/插图附件。
-- **离线全文与语义重排**：基于 SQLite FTS5 与中文二元组预切分构建本地旁路索引，支持用自然语言描述情境、模型或实验检索题目，无需联网或外部向量库。
-- **题族（`family_id`）去重**：同一母题的不同卷源或轻微变式归入同一题族，检索和组卷时自动避开重复原题及同族变式。
-- **`4d-v2` 四维难度画像**：从信息提取（`info`）、核心破题（`insight`）、关系整合（`integration`）和执行负荷（拆分为推理负荷 `reasoning_load` 与数学负荷 `math_load`）评估整题难度，可精准筛选“重破题、轻计算”等题型。
-- **三维受控考点词表**：统一维护知识（`concept`）、模型（`model`）、方法（`method`）三个维度的受控词与别名映射（见 [config/concepts.json](config/concepts.json)）。
+### 1. 整理好的 16,426 道结构化题库，怎么搜都顺手
+- **完整保留原题细节**：每道题都拆分成结构化卡片，保留题干、小问、选项、标准答案、解析、试卷出处，以及原生的公式和物理插图。
+- **用大白话就能离线搜题**：不用记复杂的关键词，直接输入“嫦娥六号绕月飞行”“小球碰撞测动量守恒”这样的自然描述就能离线搜到相关题目（底层使用 SQLite 本地全文索引，无需联网或外部服务）。
+- **自动识别“换壳题”并去重**：同一道母题在不同试卷里的改编版本或轻微变式，系统会归为同一组（`family_id`），找题和组卷时自动避开重复原题及换壳变式。
+- **按“思维量”和“计算量”拆解难度**：不止给一个笼统的“难/中/易”，而是从 4 个直观维度打分（`4d-v2`）——**读题提取信息难不难**（`info`）、**找到解题切入点难不难**（`insight`）、**需要串联几个知识点**（`integration`）、**推理和数学计算有多繁琐**（`reasoning_load` / `math_load`），方便精准挑出“重思路、少计算”的好题。
+- **统一的考点、模型与方法标签**：把高中物理的知识考点、常见物理模型和解题方法整理成标准标签表（见 [config/concepts.json](config/concepts.json)），查“传送带”“板块模型”“等效法”都能精准命中。
 
-### 2. 防超纲门禁与口语教学进度检索
-- **严格进度过滤**：支持按教材顺序进度（`--up-to`）或跳章已授集合（`--allowed-topic`）筛题，同时检查题目板块、已登记必需板块与考点关联，拦截超纲题。
-- **口语教学阶段筛选**：支持 `--teaching`（主练目标）与 `--taught-through`（解题进度），直接理解如 `"出点牛二的题"`、`"刚学牛二"` 等一线教学表达，自动推断允许范围并排除未核实的待复核题。
+### 2. 自动防超纲，听得懂老师平时的进度说法
+- **按教学进度严格筛题**：可以按教材顺序指定“目前学到哪一章”（`--up-to`），也可以针对跳章教学指定“已经学过哪几章”（`--allowed-topic`）。系统不仅看题目所属章节，还会检查解题实际用到的隐含知识，把超纲题挡在外面。
+- **直接用平时备课的口语筛选**：支持 `--teaching`（想练什么）和 `--taught-through`（刚学到哪），直接写 `"出点牛二的题"`、`"刚学牛二"` 就能自动推算合适范围，同时过滤掉还没核实清楚范围的题目。
 
-### 3. 严谨的组卷、核查与双版排版导出
-- **锁包—核查—出稿—采用闭环**：
-  1. **草稿锁包**：通过 `pack_lock.json` 与 `cards/` 快照冻结题序、画像版本与图片素材，草稿阶段只读主库、不污染用题记录。
-  2. **题目物理核查**：提供 `tools/question_qa.py`，支持导出待核题包、逐问核对题图/方向/共用条件/答案解析与必需知识并登记审定结果；检索、新锁与正式采用均会拦截已知错题或未决争议题。
-  3. **双版 Word & PDF 一键排版**：同时导出可编辑 `.docx` 与可打印 `.pdf`。学生版自动隐藏答案、解析、难度标签与内部审计信息，仅在计算题下保留无框作答留白；内置插图与版式审计（`layout_audit.json`）防止漏图或答案图混入学生版；重印与切换支持原子替换与异常恢复保护。
-  4. **正式采用记账**：收到明确确认后通过 `build_exam.py --adopt` 在同一事务中核验状态并写入用题历史。
-- **三种教学交付模板**：
-  - **日常刷题包**（`tools/build_exam.py --spec` / `--ids`）：按分组条件联合选题或手选题号。
-  - **广东高考结构模拟卷**（`tools/build_exam.py --gd-mock`）：遵循 7 单选 + 3 多选 + 5 非选择的广东卷结构与三层模块配比校验，支持通用卷及绑定学生进度与避重的**个人广东模拟卷**。
-  - **专题突破教案**（`tools/build_lesson.py`）：包含时间轴、基础要点、分模块课堂例题（含教学提示）与课后作业，输出学生全本与教师全本。
+### 3. 从选草稿、把关审题到导出双版 Word / PDF
+整个出卷流程设计成清晰可控的四步，避免手滑弄乱记录：
 
-### 4. 本地学情闭环与错题照入账
-- **隐私完全留在本地**：所有学生档案、已授进度、作答成绩、错题照摘录与导出工作稿均保存在本机，不上传云端，且由 `.gitignore` 忽略。
-- **可追溯的学情入账**：通过 `student_profile.py` 建档，将教师自然语言批改反馈或错题照经 `note → ingest` 结构化入账，每条事实保留逐字原话证据（`evidence`），支持勘误更正与跨库导出导入。
-- **薄弱点提取与强化推荐**：`mastery` 与 `weakness --recommend` 基于独立作答证据统计各主考点得分率，自动生成带已授范围和避重约束的强化练习方向。
+1. **先出草稿，不污染正式记录**：选定题目后会先生成一份只读草稿目录，把题序、当前难度标签和图片快照固定在 `pack_lock.json` 与 `cards/` 中，不满意可以随时换题重来。
+2. **出卷前做物理把关**：内置审题工具 `tools/question_qa.py`，可以逐题核对题图方向、共用条件、答案解析有没有硬伤，并记录审定结论；已知错题或有争议的题在后续找题、组卷和定稿时都会被自动拦下。
+3. **一键导出学生版和答案版（Word + PDF）**：同时生成可继续微调的 `.docx` 和可直接打印的 `.pdf`。学生版会自动隐藏答案、解析、难度标签和内部标记，只在计算题下面留出干净的作答空白；导出时还会自动检查有没有漏图、或者不小心把答案图放进学生版（结果写入 `layout_audit.json`），文件替换也带有防损坏保护。
+4. **确认定稿再记账**：老师确认采用这套卷子后，执行 `build_exam.py --adopt` 正式登记到用题历史里，下次给同一位学生出题就会自动避开这些题。
 
-### 5. 为 AI 助手协作设计
-仓库提供完整的 [AGENTS.md](AGENTS.md) 协作规范，约定自然语言到 CLI 参数的映射、组卷硬约束、题目核查流程与学情入账口径。你可以直接把仓库交给 Codex、Antigravity、Claude Code 等 AI 助手，用自然语言下达需求（例如：“给某位刚学完牛二的同学出一套 6 道重破题、少计算的巩固练习，先查题核对再出双版草稿”）。
+支持 **3 种常见教学稿件**：
+- **日常刷题包**（`tools/build_exam.py --spec` / `--ids`）：按分组条件自动选题，或自己指定题号组卷。
+- **广东高考结构模拟卷**（`tools/build_exam.py --gd-mock`）：按广东卷“7 单选 + 3 多选 + 5 非选择”的题型和模块分值比例校验，既能出通用卷，也能绑定具体学生进度和做题历史的**个人定制模拟卷**。
+- **专题突破教案**（`tools/build_lesson.py`）：包含时间安排、基础要点、分模块课堂例题（附教学提示）和课后作业，同时输出学生讲义与教师讲义。
 
-### 6. 增量入库与教学任务评测（可选）
-- **多源增量入库**：支持 Word（`.docx`）、单栏文本 PDF 与扫描件视觉转卡三条流水线，经隔离分片预检、去重与发布门禁后合入主库（详见 [docs/ingest_guide.md](docs/ingest_guide.md)）。
-- **真实教学任务评测**：提供匿名化的教学任务冻结与验收框架，用于回归验证检索、组卷与核查质量（详见 [docs/teaching_tasks.md](docs/teaching_tasks.md)）。
+### 4. 本地学生学情与错题照闭环
+- **所有隐私只留在你自己电脑里**：学生档案、学习进度、每次测验成绩、错题照片和导出的试卷都在本地保存，不上传任何服务器，也已经被 `.gitignore` 自动排除，不会误推到 Git。
+- **批改反馈和错题照都能记进档案**：用 `student_profile.py` 建档后，可以把老师平时写的批改评语，或者学生拍来的错题照片整理入账（`note → ingest`），每条记录都保留原始凭据，支持事后更正，也支持在不同电脑间导出导入。
+- **按薄弱点推荐巩固练习**：`mastery` 和 `weakness --recommend` 会根据学生独立作答的真实表现，找出丢分多的核心考点，直接给出不超纲、不重复原题的强化练习建议。
+
+### 5. 开箱即用的 AI 助手协作模式
+仓库根目录的 [AGENTS.md](AGENTS.md) 已经把“大白话需求怎么转成检索参数”“出卷有哪些红线”“怎么审题和记错题”写得清清楚楚。你只需把项目打开交给 Codex、Antigravity、Claude Code 等 AI 助手，直接说人话就行——例如：“给这位刚学完牛顿第二定律的同学出 6 道重思路、少计算的巩固题，先帮我检查一遍有没有错题或超纲，再出学生版和答案版草稿”。
+
+### 6. 自己补充新题 & 测试出卷效果（可选）
+- **持续扩充自己的题库**：支持导入 Word（`.docx`）、单栏文本 PDF 和拍照/扫描卷，先在临时目录里自动去重和检查质量，通过后再合进正式题库（详见 [docs/ingest_guide.md](docs/ingest_guide.md)）。
+- **用脱敏需求做效果验收**：如果你改了筛选规则或想测试不同模型/流程的出卷质量，可以用 `docs/teaching_tasks.md` 里的匿名任务测试框架做对比复核。
 
 ---
 
 ## 30 秒快速上手（内置 279 题示例）
 
-### 1. 试一次防超纲检索与题族合并
+### 1. 试一次自动防超纲找题与同题去重
 
-安装 Git 和 Python 3.12，打开终端执行以下命令（Windows 可将 `python3.12` 换成 `py -3.12`）：
+先装好 Git 和 Python 3.12，在终端里运行下面三行命令（Windows 把 `python3.12` 换成 `py -3.12`）：
 
 ```sh
 git clone https://github.com/whygugesooslim/physics-question-bank.git
@@ -75,35 +77,35 @@ cd physics-question-bank
 python3.12 examples/demo.py
 ```
 
-这一步**只使用 Python 标准库**，无需安装任何第三方依赖。示例会演示：
-1. 从 2024 年全国卷和各地试卷中筛选 `P5`「万有引力与宇宙航行」`L2–L3` 的 16 道题；
-2. 设定教学进度只学到 `P5`，自动排除另需机械能、动量或振动知识的 5 道超纲题；
-3. 用两句口语分别语义检索“绕月飞行”和“卫星圆周运动”，每次取前 3 道，海南卷同一道题命中两次，按题族合并后保留 5 道。
+这一步**只用 Python 自带的标准库**，不用装任何第三方包。运行后会依次演示：
+1. 从 2024 年全国卷及各地高考真题里，筛选 `P5`「万有引力与宇宙航行」中等难度（`L2–L3`）的 16 道题；
+2. 假设学生目前只学到 `P5`，自动剔除 5 道还用到机械能、动量或振动的超纲题，剩下 11 道；
+3. 用两句大白话分别搜索“绕月飞行”和“卫星圆周运动”，各取前 3 道，其中海南卷有一道题被搜到两次，按同题自动合并后保留 5 道。
 
-你也可以直接用命令行自定义条件。加上 `--sample` 会始终读取 [内置示例库](examples/gaokao_sample/) 且不读取学生档案；去掉 `--sample` 则读取根目录的完整题库：
+你也可以直接用命令行换条件试试。带上 `--sample` 会固定读 [内置示例库](examples/gaokao_sample/)（不读任何学生档案）；去掉 `--sample` 则读根目录的完整题库：
 
 ```sh
 python3.12 tools/query_bank.py --sample --year 2024 --topic P5 --level L2-L3 --up-to P5 --limit 3
 python3.12 tools/query_bank.py --sample --semantic "验证动量守恒的小球碰撞实验" --type 实验 --unique-family --limit 3
 ```
 
-> 示例库取自完整库 `05` 真题池的 2024 年记录，包含全国甲、新课标、广东、北京等 19 个考区或卷别标记（280 条出处对应 279 道独立题目，不含模拟卷），每道题均包含答案、解析、教学范围、考点关联和 `4d-v2` 难度画像。
+> 内置示例库整理自 2024 年高考物理真题，涵盖全国甲、新课标、广东、北京等 19 个考区或卷别（280 条试卷出处对应 279 道独立题目，不含模拟卷），每道题都自带答案、解析、教学范围、考点标签和四维难度评分。
 
 ### 2. 导出学生版和答案版（Word + PDF）
 
-如需导出可编辑 Word 和可打印 PDF，请先安装 [LibreOffice](https://www.libreoffice.org/download/download-libreoffice/)（仅检索时无需安装 LibreOffice 或字体）。若 LibreOffice 安装在自定义目录，可将环境变量 `SOFFICE_PATH` 设为 `soffice` 可执行文件的完整路径。
+如果只想搜题，不需要装 LibreOffice 或字体；如果要一键导出可编辑的 Word 和可打印的 PDF，请先安装 [LibreOffice](https://www.libreoffice.org/download/download-libreoffice/)。若 LibreOffice 装在自定义路径，把环境变量 `SOFFICE_PATH` 指向 `soffice` 可执行文件即可。
 
-出卷使用系统字体，源码和两个数据包均不附带字体：
+排版直接使用系统自带字体，仓库和数据包不附带字体文件：
 
 | 系统 | 中文字体准备 |
 | --- | --- |
-| **macOS** | 默认使用宋体（`Songti SC`）。如果系统缺少该字体，可在“字体册”中搜索并下载宋体。 |
-| **Windows** | 默认使用宋体（`SimSun`）。如果缺少，安装简体中文补充字体，或在配置中将 `chinese_fallback` 改为已安装字体名（如 `Microsoft YaHei`）。 |
-| **Linux** | 默认使用 `Noto Serif CJK SC`。Debian / Ubuntu 可运行 `sudo apt install fonts-noto-cjk fonts-liberation fonts-dejavu-extra` 安装中、西文与数学字体。 |
+| **macOS** | 默认使用宋体（`Songti SC`）。若系统缺少，在“字体册”里搜索下载宋体即可。 |
+| **Windows** | 默认使用宋体（`SimSun`）。若缺少，可安装简体中文补充字体，或在配置里把 `chinese_fallback` 改成已装字体（如 `Microsoft YaHei`）。 |
+| **Linux** | 默认使用 `Noto Serif CJK SC`。Debian / Ubuntu 可运行 `sudo apt install fonts-noto-cjk fonts-liberation fonts-dejavu-extra` 一次装齐中英文和数学字体。 |
 
-字体配置位于 [config/layout.json](config/layout.json) 的 `fonts` 字段（macOS 使用 `chinese_macos`、`latin_fallback`、`math_macos`；Windows 使用带 `_fallback` 的字段；Linux 使用 `chinese`、`latin`、`math`）。在多台电脑间协作编辑 Word 时，安装相同字体可减少换行和分页差异。
+字体配置都在 [config/layout.json](config/layout.json) 的 `fonts` 字段里（macOS 用 `chinese_macos`、`latin_fallback`、`math_macos`；Windows 用带 `_fallback` 的字段；Linux 用 `chinese`、`latin`、`math`）。多台电脑协作改 Word 时装同一套字体，能尽量避免换页跑版。
 
-安装依赖、自检环境并导出双版示例卷：
+安装 Python 依赖、自检环境并导出一套示例双版卷：
 
 **macOS / Linux**
 
@@ -123,118 +125,118 @@ py -3.12 -m venv .venv
 .venv\Scripts\python.exe examples\demo.py --export 交付\高考示例
 ```
 
-打开 `交付/高考示例/` 即可查看学生版与答案版的 `.docx` / `.pdf`、选题锁文件（`pack_lock.json`）和版式审计报告（`layout_audit.json`）。再次导出时请换一个空目录。如需手动指定题号导出，请参考 [选择题库](docs/usage.md#选择题库)。示例出卷只生成草稿，不登记用题记录。
+运行完打开 `交付/高考示例/`，就能看到学生版和答案版的 `.docx` / `.pdf`、固定题序的 `pack_lock.json` 和排版检查报告 `layout_audit.json`。再次导出时换一个新的空目录即可。想手动挑题号出卷，可以看 [选择题库](docs/usage.md#选择题库)。示例出卷只生成草稿，不会记入任何正式用题历史。
 
 ---
 
 ## 安装完整题库（16,426 题）
 
-本项目将**程序源码**与**完整题库数据包**分开分发：
-- 当前源码版本为 **`v2.1.0`**；
-- 完整题库数据包直接沿用 GitHub Releases 中 [**v2.0.0 下载页**](https://github.com/whygugesooslim/physics-question-bank/releases/tag/v2.0.0) 的 `physics-bank-01.zip`、`physics-bank-02.zip` 和 `SHA256SUMS.txt`（共约 2.68 GB；GitHub 自动生成的 Source code 归档仅含源码和示例库，不含完整题库）。
+为了避免 Git 仓库过大，本项目把**程序代码**和**完整题库数据包**分开发布：
+- 当前最新源码版本为 **`v2.1.0`**；
+- 完整题库数据包直接沿用 GitHub Releases 中 [**v2.0.0 下载页**](https://github.com/whygugesooslim/physics-question-bank/releases/tag/v2.0.0) 的 `physics-bank-01.zip`、`physics-bank-02.zip` 和 `SHA256SUMS.txt`（共约 2.68 GB；页面底部 GitHub 自动打包的 Source code 只含代码和 279 题示例，不含完整题库）。
 
-### 1. 下载与校验
+### 1. 下载并核对文件完整性
 
-将上述三个文件下载到**仓库目录的上一层**（与 `physics-question-bank/` 同级），建议先校验文件完整性：
+把上述三个文件下载到**仓库文件夹的上一级目录**（和 `physics-question-bank/` 放在一起），建议先核对一下哈希值，确认下载没有损坏：
 
 ```sh
-# 在存放两个 ZIP 与 SHA256SUMS.txt 的目录执行
+# 在存放两个 ZIP 和 SHA256SUMS.txt 的目录执行
 # macOS
 shasum -a 256 -c SHA256SUMS.txt
 # Linux
 sha256sum -c SHA256SUMS.txt
 ```
 
-Windows PowerShell 可用 `Get-FileHash physics-bank-01.zip, physics-bank-02.zip -Algorithm SHA256` 对照 `SHA256SUMS.txt` 中的校验值。
+Windows PowerShell 可以用 `Get-FileHash physics-bank-01.zip, physics-bank-02.zip -Algorithm SHA256` 对照 `SHA256SUMS.txt` 里的校验值。
 
 ### 2. 解压到仓库根目录
 
-进入 `physics-question-bank/` 仓库根目录，按**先第二包、再第一包**的顺序解压，以保留第一包中的新版 `题库权利声明.txt`：
+进入 `physics-question-bank/` 目录，按**先解第二包、再解第一包**的顺序解压，这样可以保留第一包里最新版的 `题库权利声明.txt`：
 
 ```sh
 python3.12 -m zipfile -e ../physics-bank-02.zip .
 python3.12 -m zipfile -e ../physics-bank-01.zip .
 ```
 
-> 如果使用图形解压工具，请确保解压后的 `db/`、`cards/` 与 `tools/` 位于同一目录层级，并选择合并文件夹。
+> 如果用双击或解压软件手动解压，请确保解压出来的 `db/`、`cards/` 和 `tools/` 在同一级目录下，并选择合并文件夹。
 
-### 3. 验证安装与体验完整库
+### 3. 验证安装并试跑几条命令
 
 ```sh
 git status --short
 python3.12 tools/query_bank.py --limit 1
 ```
 
-- `git status --short` 应**无输出**（`db/` 和 `cards/` 已由 `.gitignore` 忽略）；
-- 检索输出应显示「**共命中 16426 题**」。
+- `git status --short` 应该**没有任何输出**（`db/` 和 `cards/` 已自动被 Git 忽略）；
+- 查题结果会显示「**共命中 16426 题**」。
 
-完整库开箱即用，无需再次初始化数据库，已附带 `4d-v2` 难度画像与离线语义索引，学生档案和历史记录初始为空。以下为几条常用查询示例：
+完整库解压即用，已经自带 `4d-v2` 难度评分和离线搜索索引，不需要再初始化数据库，学生档案和历史记录默认全空。可以试着跑几条常用命令：
 
 ```sh
-# 按板块和难度查询
+# 按章节和难度找题
 python3.12 tools/query_bank.py --topic P11 --level L2 --limit 2
 
-# 按口语教学目标与已授阶段防超纲筛选（输出推断依据与待复核统计）
+# 用大白话指定想练的内容和当前进度，自动防超纲
 python3.12 tools/query_bank.py --teaching "出点牛二的题" --taught-through "刚学牛二" --json --with-meta --limit 3
 
-# 离线语义检索 + 进度过滤 + 题族去重
+# 离线语义搜题 + 进度限制 + 自动去除换壳重复题
 python3.12 tools/query_bank.py --semantic "碰撞后粘在一起，求机械能损失" --up-to P7 --level L2-L4 --type 计算 --unique-family --limit 3
 
-# 查询广东高考原卷整题（需按模板配置本地卷名）
+# 按年份查看广东高考原卷整题（需按模板配置本地卷名）
 python3.12 tools/gd_originals.py --year 2025
 ```
 
-### 升级与老用户迁移提示
+### 后续升级与老用户迁移
 
-- **日常仅更新程序代码**：在仓库根目录执行 `git pull --ff-only` 即可。根目录的本地数据库、题卡、校准集、广东原卷配置和教学工作稿均由 Git 忽略，**更新代码不会覆盖你的本地题库与学情记录**。
-- **已有旧版教学记录、需要更新数据包的用户**：请保留原目录，在新目录重新克隆并安装同一版本的两个数据包，再按 [学情转移说明](docs/usage.md#更正与数据转移) 逐个导出并导入学生档案。历史试卷、作业照片和自行入库的试题仍保留在原目录。
+- **平时只更新程序功能**：在仓库根目录运行 `git pull --ff-only` 就行。你的本地题库、学生记录、个人配置和导出的试卷都在 Git 忽略列表里，**更新代码不会覆盖任何本地数据**。
+- **已经录了不少学生记录、以后想换新版数据包时**：保留老目录别删，在新目录重新克隆并解压新版数据包，再按 [学情转移说明](docs/usage.md#更正与数据转移) 把学生档案逐个导出再导进去。历史试卷、错题照片和自己录入的题都安全留在老目录里。
 
 ---
 
 ## 目录结构与文档导航
 
-### 仓库结构
+### 仓库里都有什么
 
 ```text
 physics-question-bank/
-├── AGENTS.md                 # AI 助手协作规范、口语检索映射与组卷/入库红线
-├── README.md                 # 项目总览与快速上手指南（本文件）
+├── AGENTS.md                 # 给 AI 助手看的操作说明书（大白话查题映射、出卷与审题规范）
+├── README.md                 # 项目介绍与上手指南（本文件）
 ├── LICENSE                   # 个人非商业使用许可 1.0
-├── requirements.txt          # 导出 Word/PDF 与 PDF 解析依赖
-├── config/                   # 17 板块定义、受控考点词表、难度量规、版式与模拟卷结构配置
-├── docs/                     # 命令手册、增量入库指南、考点标注验收与教学任务评测文档
+├── requirements.txt          # 导出 Word/PDF 和解析 PDF 所需的 Python 依赖
+├── config/                   # 17 个章节定义、考点/模型/方法标签表、难度打分标准、排版与模拟卷规则
+├── docs/                     # 详细命令手册、自建入库指南、考点标注标准与效果评测说明
 ├── examples/
-│   ├── demo.py               # 零依赖快速体验与双版导出脚本
+│   ├── demo.py               # 零依赖快速体验与示例出卷脚本
 │   └── gaokao_sample/        # 内置 2024 年高考真题示例库（279 题，只读）
-├── tools/                    # 检索、核查、组卷、教案、学情、索引构建与增量入库 CLI 工具
-├── tests/                    # 回归测试套件（run_all.py）与完整库审计脚本（audit.py）
-├── db/                       # [安装完整包后生成，Git 忽略] SQLite 主库与离线语义索引
-├── cards/                    # [安装完整包后生成，Git 忽略] 16,426 道结构化题卡与公式/插图附件
-└── 交付/                     # [出卷时生成，Git 忽略] 按学生与卷次归档的双版 Word/PDF 与锁包
+├── tools/                    # 找题、审题、组卷、教案、学情管理、建索引与入库工具
+├── tests/                    # 自动化回归测试（run_all.py）和完整库体检脚本（audit.py）
+├── db/                       # [解压完整包后生成，Git 忽略] 本地 SQLite 主库与离线搜索索引
+├── cards/                    # [解压完整包后生成，Git 忽略] 16,426 道题卡与公式/插图文件
+└── 交付/                     # [出卷时自动生成，Git 忽略] 按学生和卷次归档的双版 Word/PDF 与草稿快照
 ```
 
-### 文档与核心配置导航
+### 进阶文档与配置文件
 
-| 文档 / 配置 | 说明 |
+| 文件 | 里面写了什么 |
 | --- | --- |
 | [docs/usage.md](docs/usage.md) | 完整命令手册：[检索参数](docs/usage.md#检索参数) · [日常刷题包](docs/usage.md#日常刷题包) · [广东模拟卷与专题教案](docs/usage.md#广东模拟卷与专题教案) · [学生学情](docs/usage.md#学生学情) · [错题照](docs/usage.md#错题照) · [更正与数据转移](docs/usage.md#更正与数据转移) |
-| [AGENTS.md](AGENTS.md) | AI 助手接入规范：口语需求参数映射、组卷与题目核查流程、学情与入库门禁 |
-| [docs/ingest_guide.md](docs/ingest_guide.md) | 增量入库指南：Word（DOCX）、单栏文本 PDF 与扫描件视觉转卡流水线 |
-| [docs/concept_annotation_spec.md](docs/concept_annotation_spec.md) | 三维受控考点闭卷标注、批量合议与三层验收口径 |
-| [docs/teaching_tasks.md](docs/teaching_tasks.md) | 真实教学任务匿名评测框架与虚构样例 |
-| [config/taxonomy.json](config/taxonomy.json) | 高中物理 17 板块编码（`P1`–`P17`）与章节顺序 |
-| [config/profile_v2_rubric.md](config/profile_v2_rubric.md) | `4d-v2` 四维难度画像评分量规 |
-| [config/concepts.json](config/concepts.json) | 受控考点、物理模型与解题方法词表 |
-| [config/layout.json](config/layout.json) / [config/paper_structure.json](config/paper_structure.json) | 统一排版参数（字体/行距/留白/卷头）与广东模拟卷结构校验配置 |
+| [AGENTS.md](AGENTS.md) | AI 助手协作规范：口语需求怎么转成命令参数、出卷硬约束、审题与入库规则 |
+| [docs/ingest_guide.md](docs/ingest_guide.md) | 自建入库指南：怎么把自己的 Word、文本 PDF 和扫描卷导入题库 |
+| [docs/concept_annotation_spec.md](docs/concept_annotation_spec.md) | 考点、模型、方法三维标签的标注口径与验收方法 |
+| [docs/teaching_tasks.md](docs/teaching_tasks.md) | 用脱敏后的真实教学需求评估出卷效果的方法与样例 |
+| [config/taxonomy.json](config/taxonomy.json) | 高中物理 17 个章节板块编码（`P1`–`P17`）与教学顺序 |
+| [config/profile_v2_rubric.md](config/profile_v2_rubric.md) | `4d-v2` 四维难度打分标准 |
+| [config/concepts.json](config/concepts.json) | 考点、物理模型与解题方法的标准标签及别名表 |
+| [config/layout.json](config/layout.json) / [config/paper_structure.json](config/paper_structure.json) | 试卷统一版式参数（字体/行距/留白/卷头）与广东模拟卷结构校验规则 |
 
 ---
 
 ## 进阶使用与维护
 
-- **验证安装与回归测试**：使用虚拟环境运行 `.venv/bin/python tests/run_all.py`（需要 LibreOffice，无需安装完整库）。已安装完整数据包时，可继续运行 `.venv/bin/python tests/audit.py --expected-count 16426` 核验题库完整性。
-- **从零新建空白题库**：在独立的新克隆中安装好依赖后，运行 `.venv/bin/python tools/init_db.py` 初始化空库，再按 [增量入库指南](docs/ingest_guide.md) 导入自有题目。[PDF 题源模板](config/pdf_sources.example.json) 与 [广东原卷模板](config/gd_originals.example.json) 可复制后去掉 `.example` 后缀按需填写。若主动调用外部模型进行标注或视觉转卡，请先自行核对将要发送的资料。
-- **重建内置高考示例库**：在已安装纯数据包的仓库中运行 `tools/export_sample_bank.py --year 2024`（仅取指定年份的 `05` 真题池，按题 ID 去重，保留出处与插图，重建语义索引并校验 20 MB 上限）；独立校验运行 `tools/export_sample_bank.py --check --year 2024`。
-- **校验与发布完整数据包**：仅在题库数据变动后运行 `python3.12 tools/check_data_packs.py <两个ZIP所在目录>`，检查包内路径、文件完整性与 Git 冲突，并自动生成 `SHA256SUMS.txt`。日常代码迭代只需提交和推送源码。
+- **跑一遍自动化测试**：在虚拟环境下运行 `.venv/bin/python tests/run_all.py`（需要 LibreOffice，不需要安装完整题库）。装了完整数据包后，还可以运行 `.venv/bin/python tests/audit.py --expected-count 16426` 检查 16,426 道题和所有图片素材是否完整。
+- **从零建一个完全空白的自有题库**：新克隆仓库并装好依赖后，运行 `.venv/bin/python tools/init_db.py` 初始化空库，再按 [自建入库指南](docs/ingest_guide.md) 导入你自己的题目。[PDF 题源模板](config/pdf_sources.example.json) 和 [广东原卷模板](config/gd_originals.example.json) 可以复制后去掉 `.example` 后缀按需填写。如果你主动调用外部大模型帮忙打标签或识图，请先自行确认要发送的资料内容。
+- **重新生成内置高考示例库**：在装有纯数据包的目录运行 `tools/export_sample_bank.py --year 2024`（仅提取指定年份的官方高考真题，自动去重、保留出处与插图、重建搜索索引并确保体积不超过 20 MB）；单独校验可运行 `tools/export_sample_bank.py --check --year 2024`。
+- **校验完整数据包边界**：只有完整题库数据发生变化时，才需要运行 `python3.12 tools/check_data_packs.py <两个ZIP所在目录>`，检查压缩包完整性和路径冲突，并自动生成 `SHA256SUMS.txt`。日常改代码直接提交源码即可。
 
 ---
 
