@@ -67,7 +67,7 @@
 }
 ```
 
-先用现有生成入口冻结任务，或将 `TASKS` 指向已有任务 JSONL。`gold` 生成单个 `tasks.jsonl`；`pilot`、`p1`、`p2` 按波生成 `wave_001/tasks.jsonl` 等。生产全扫入口见 [README](../README.md#生产考点扫描与分波合库)。
+先用现有生成入口冻结任务，或将 `TASKS` 指向已有任务 JSONL。`gold` 生成单个 `tasks.jsonl`；`pilot`、`p1`、`p2` 按波生成 `wave_001/tasks.jsonl` 等。生产全扫入口见 [命令手册](usage.md#生产考点扫描与分波合库)。
 
 ```sh
 "$PY" tools/prepare_concept_waves.py --tier gold --output shards/concept_gold_new

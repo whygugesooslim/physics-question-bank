@@ -40,7 +40,7 @@ Word 和文本 PDF 预检发现题面提到插图却无图无表，或非选择�
 
 ### 2. 文本 PDF
 
-先在 [pdf_sources.json](../config/pdf_sources.json) 登记已核对的单栏题面与答案配对卷组，再拆到隔离分片：
+先复制 [pdf_sources.example.json](../config/pdf_sources.example.json) 为 `config/pdf_sources.json`，登记已核对的单栏题面与答案配对卷组，再拆到隔离分片：
 
 ```sh
 "$PY" tools/ingest_pdf.py "$SOURCE_ROOT" --group "$PDF_GROUP" --shard shards/new_pdf_batch
