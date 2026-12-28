@@ -13,8 +13,10 @@
 !/docs/usage.md
 !/docs/ingest_guide.md
 !/docs/concept_annotation_spec.md
+!/docs/teaching_tasks.md
 !/config/
 !/config/concept_annotation_prompt.txt
+!/config/concept_annotation_prompt_v7.txt
 !/config/concepts.json
 !/config/error_types.json
 !/config/fonts.conf
@@ -26,6 +28,7 @@
 !/config/profile_v2_rubric.md
 !/config/solution_style.json
 !/config/taxonomy.json
+!/config/teaching_stages.json
 !/tests/
 !/tests/*.py
 !/tests/fixtures/

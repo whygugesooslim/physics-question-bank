@@ -11,7 +11,7 @@ from init_db import PDF_CONFIG, ROOT, config, json_line
 from pdf_io import extract_pdf_lines, open_pdf_render, render_page_image
 
 CHINESE=re.compile(r'[\u3400-\u9fff]')
-PAGE_NO=re.compile(r'^(?:第\s*\d+\s*页(?:.*共.*页)?|\d+/\d+)$')
+PAGE_NO=re.compile(r'^(?:(?:学生版|答案版|学生全本|教师全本)\s*·\s*)?(?:第\s*\d+\s*页(?:.*共.*页)?|\d+/\d+)$')
 COMPACT_KEY=re.compile(r'^\s*(?:题号|答案)\s*[:：]?\s+(.*)$')
 
 
@@ -73,6 +73,20 @@ def fix_pdf_marker_stacks(packets):
     return inserts+[row for row in packets if row['position'] not in consumed]
 
 
+def _crop_start(packets, start):
+    """Include raised fragments from the first line on both sides of a crop boundary."""
+    first=packets[start]
+    top,bottom=first['bbox'][1::2]
+    for i in range(start+1,len(packets)):
+        item=packets[i]
+        y0,y1=item['bbox'][1::2]
+        if item['page']!=first['page'] or y0>=bottom or y1<=top:
+            break
+        top=min(top,y0)
+    # End the preceding crop here, before any glyphs from this line.
+    return max(0.0,top-3)
+
+
 def source_crop(doc, packets, offset, end, assets, *, category):
     first=packets[offset]
     part=packets[offset:end]
@@ -85,9 +99,9 @@ def source_crop(doc, packets, offset, end, assets, *, category):
         page=doc[page_no-1]
         try:
             page_width,page_height=page.get_size()
-            top=max(0.0,first['bbox'][1]-3) if page_no==first['page'] else 8.0
+            top=_crop_start(packets,offset) if page_no==first['page'] else 8.0
             if following and following['page']==page_no:
-                bottom=max(top+1,following['bbox'][1]-0.3)
+                bottom=max(top+1,_crop_start(packets,end))
             elif page_no==last['page']:
                 bottom=min(page_height,max(last['bbox'][3]+8,page_height*.93))
             else:

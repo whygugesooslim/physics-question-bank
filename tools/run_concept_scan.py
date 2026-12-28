@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from functools import partial
 from hashlib import sha256
-from io import BytesIO
 import json
 from pathlib import Path
 import random
@@ -17,21 +16,21 @@ import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from PIL import Image
-
 from annotation_cli import Seat, executable, invoke_closed_book, scan_model
 from build_concepts import VOCAB, read_vocab
 from card_store import atomic_json
 from concept_jury import BatchRunner, TASK_FIELDS, json_records, validate_answer
+from concept_checks import V6_HASH, prompt_bytes, review_issues
+from concept_review import offline_review
 from profile_rules import get_active_rubric_version
 from init_db import ROOT, config, connect, json_line
-from prepare_concept_waves import task_for_question
+from prepare_concept_waves import attachable, task_for_question
 
 PROMPT = ROOT / 'config/concept_annotation_prompt.txt'
-PROMPT_SHA256 = '47b5f414ca8bb7bcbc05225d78ac1a6807ffea314dd4e88755d8d9d119efa3a0'
+PROMPT_SHA256 = V6_HASH
 GOLD = ROOT / 'tests/fixtures/concept_gold.jsonl'
 SHARDS = ROOT / 'shards'
-MODES = dict(batch500='concept_batch500', full='concept_full')
+MODES = dict(batch500='concept_batch500', full='concept_full', stale='concept_stale', untagged='concept_untagged')
 GROUPS = ('random_val100', 'random_other', 'focus')
 # Use only specific signals in the active original solution. Queue entries require human review.
 SIGNALS = {
@@ -237,37 +236,10 @@ def audit_sample(directory, meta, tasks):
         raise ValueError('抽样题状态或题族有变化，开发集隔离检查失败')
 
 
-def attachable(batch):
-    tasks, images = [], []
-    for task in batch:
-        question = dict(task, image_refs=[])
-        assets = (ROOT / 'cards' / task['question_id'] / 'assets').resolve()
-        for ref in task['image_refs']:
-            path = (ROOT / ref['path']).resolve(strict=True)
-            if not path.is_relative_to(assets) or not path.is_file():
-                raise ValueError('题卡附件路径越界')
-            raw = path.read_bytes()
-            if ref.get('sha256') and sha256(raw).hexdigest() != ref['sha256']:
-                raise ValueError(f"冻结图片的内容已变更：{task['question_id']} {ref['id']}")
-            suffix = path.suffix.lower()
-            if suffix not in ('.png', '.jpg', '.jpeg', '.webp'):
-                with Image.open(BytesIO(raw)) as original, BytesIO() as png:
-                    original.convert('RGBA').save(png, format='PNG')
-                    suffix, raw = '.png', png.getvalue()
-            images.append((suffix, raw))
-            question['image_refs'].append(dict(id=ref['id'], blocks=ref['blocks'], attachment_index=len(images)))
-        tasks.append(question)
-    return tasks, images
-
-
 def annotate(batch, prompt, vocabulary, topics, timeout, binary, seat, max_attempts=3):
-    try:
-        tasks, images = attachable(batch)
-    except (OSError, ValueError) as exc:
-        return None, [dict(error=str(exc), seconds=0, attachment_error=True)]
-    caller = partial(invoke_closed_book, binary=binary, images=images)
-    runner = BatchRunner(prompt, vocabulary, topics, timeout, caller=caller)
-    answers, attempts = runner.attempts(tasks, [(seat, 0)] * max_attempts, 'annotator')
+    caller = partial(invoke_closed_book, binary=binary)
+    runner = BatchRunner(prompt, vocabulary, topics, timeout, caller=caller, root=ROOT)
+    answers, attempts = runner.attempts(batch, [(seat, 0)] * max_attempts, 'annotator')
     if answers is not None:
         answers = {ident: dict(row, confidence='llm') for ident, row in answers.items()}
     return answers, attempts
@@ -326,13 +298,19 @@ def publish_logs(directory, mode, source, runner, *, queue=None):
         gap_questions += bool(gaps)
         gap_counts.update(gaps)
         hits = signal_review(task, row, vocabulary)
+        hits.extend(review_issues(row, task, runner.labels))
         if hits:
             reviewed.append(dict(mode=mode, question_id=row['question_id'], input_hash=row['input_hash'],
                                  scope_status=row['scope_status'], signals=hits))
+    progress = directory/'progress.json'
+    blocked = json.loads(progress.read_bytes()).get('blocked', {}) if progress.is_file() else {}
+    for ident, item in blocked.items():
+        reviewed.append(dict(mode=mode, question_id=ident, input_hash=item['input_hash'],
+                             blocked=True, signals=item['signals']))
     keep_previous = queue is not None
     if queue is None:
         queue = (SHARDS if directory == SHARDS / MODES[mode] else directory) / 'concept_review_queue.jsonl'
-    scanned = {row['question_id'] for _, row in source}
+    scanned = {row['question_id'] for _, row in source} | blocked.keys()
     other = [row for row in json_records(queue)
              if row.get('mode') != mode or (keep_previous and row['question_id'] not in scanned)
              ] if queue.exists() else []
@@ -349,16 +327,45 @@ def publish_logs(directory, mode, source, runner, *, queue=None):
 def scan_wave(folder, tasks, runner, worker, args, *, settle_failures=False):
     output, retry, log_path = (folder / name for name in ('results.jsonl', 'retry.jsonl', 'progress.json'))
     by_id = {task['question_id']: task for task in tasks}
-    done = {}
+    log = json.loads(log_path.read_bytes()) if log_path.exists() else dict(batches=[], seconds=0)
+    blocked = log.setdefault('blocked', {})
+    done, seen = {}, set()
+
+    def receive(ident, row):
+        task = by_id[ident]
+        if (row.get('input_hash') != task['input_hash'] or row.get('vocab_version') != task['vocab_version']
+                or row.get('confidence') != 'llm'):
+            raise ValueError('结果与单席冻结任务不一致')
+        # Do not wait for post-merge logging. Preserve the rejected answer
+        # locally, and never present it to the automatic merge command.
+        if 'checks' in row:
+            notes = [dict(reason='candidate_only', block=True)]
+        else:
+            try:
+                validate_answer(row, task, runner.ids, runner.topic_codes, output=True)
+                notes = review_issues(row, task, runner.labels)
+            except ValueError as exc:
+                notes = [dict(reason=getattr(exc, 'reason', 'invalid_result'), detail=str(exc)[:320], block=True)]
+        if any(note.get('block') for note in notes):
+            blocked[ident] = dict(input_hash=task['input_hash'], signals=notes, result=row)
+            return
+        done[ident] = row
+        blocked.pop(ident, None)
+
     if output.exists():
         for row in json_records(output):
             ident = row['question_id']
-            if ident not in by_id or ident in done or row.get('confidence') != 'llm':
+            if ident not in by_id or ident in seen or row.get('confidence') != 'llm':
                 raise ValueError('断点文件含未知题号、重复题号或非单席标注')
-            done[ident] = validate_answer(row, by_id[ident], runner.ids, runner.topic_codes, output=True)
-    log = json.loads(log_path.read_bytes()) if log_path.exists() else dict(batches=[], seconds=0)
+            seen.add(ident)
+            receive(ident, row)
+        if seen - done.keys():
+            atomic_json(log_path, log)
+            jsonl(output, done.values())
     failed = {ident: by_id[ident] for batch in log['batches'] if not batch['ok']
               for ident in batch['ids'] if ident not in done} if settle_failures else {}
+    if settle_failures:
+        failed.update((ident, by_id[ident]) for ident in blocked)
     pending = [task for ident, task in by_id.items() if ident not in done and ident not in failed]
     if not pending:
         jsonl(retry, failed.values())
@@ -376,15 +383,20 @@ def scan_wave(folder, tasks, runner, worker, args, *, settle_failures=False):
             batch = jobs[job]
             ids = [task['question_id'] for task in batch]
             answers, attempts = job.result()
-            if answers is None:
-                failed.update((task['question_id'], task) for task in batch)
-            else:
-                done.update(answers)
-                jsonl(output, (done[ident] for ident in by_id if ident in done))
-            log['batches'].append(dict(ids=ids, attempts=attempts, ok=answers is not None))
+            for attempt in attempts:
+                for issue in attempt.get('rejected', []):
+                    ident = issue['question_id']
+                    blocked[ident] = dict(input_hash=by_id[ident]['input_hash'], signals=[issue])
+            for ident, row in (answers or {}).items():
+                receive(ident, row)
+            missed = [ident for ident in ids if ident not in done]
+            failed.update((ident, by_id[ident]) for ident in missed)
+            log['batches'].append(dict(ids=ids, attempts=attempts, ok=not missed))
             log.update(completed=len(done), failed=len(failed), seconds=round(prior_seconds+perf_counter()-started, 3))
             atomic_json(log_path, log)
-            if answers is None:
+            if answers:
+                jsonl(output, (done[ident] for ident in by_id if ident in done))
+            if missed:
                 jsonl(retry, failed.values())
     jsonl(retry, failed.values())
     return done, log['seconds']
@@ -448,31 +460,60 @@ def save_full_progress(directory, meta, reports, retry_tasks, *, final=False):
     return report
 
 
+def remaining_tasks(folder, tasks, report, runner, completed):
+    """The frozen inputs and validated results are authoritative. Retry files are derived."""
+    expected = {task['question_id']: task for task in tasks}
+    path = folder/'results.jsonl'
+    done = set()
+    if path.is_file():
+        for row in json_records(path):
+            ident = row['question_id']
+            if ident not in expected or ident in done or ident in completed or row.get('confidence') != 'llm':
+                raise ValueError(f'{folder.name} 已完成结果重复、越界或不是单席结果')
+            validate_answer(row, expected[ident], runner.ids, runner.topic_codes, output=True)
+            done.add(ident)
+    pending = [task for task in tasks if task['question_id'] not in done]
+    if (len(tasks) != len(expected) or report['total'] != len(tasks) or
+            report['completed'] != len(done) or report['failed'] != len(pending)):
+        raise ValueError(f'{folder.name} 冻结任务、实际结果与波次统计不一致')
+    completed.update(done)
+    retry = folder/'retry.jsonl'
+    if not retry.is_file() or retry.read_bytes() != ''.join(json_line(t)+'\n' for t in pending).encode():
+        jsonl(retry, pending)
+    return pending
+
+
 def run_full(directory, meta, runner, worker, args):
     reports = {}
     retry_tasks = []
-    for name in meta['waves']:
-        folder = directory / name
-        checkpoint = folder / 'wave_summary.json'
-        if checkpoint.exists():
-            reports[name] = json.loads(checkpoint.read_bytes())
-            retry_tasks.extend(json_records(folder / 'retry.jsonl'))
+    frozen, completed = set(), set()
     for name, record in meta['waves'].items():
-        if name in reports:
-            continue
         folder = directory / name
         tasks = load_tasks(folder / 'tasks.jsonl', record, runner.vocab['version'])
+        ids = {task['question_id'] for task in tasks}
+        if frozen & ids:
+            raise ValueError(f'{name} 有跨波次重复题号')
+        frozen.update(ids)
+        cached = (folder/'wave_summary.json').is_file()
+        if not cached and worker is None:
+            raise ValueError(f'已有全扫报告但缺少 {name} 的完成记录')
         report = finish_wave(folder, tasks, runner, worker, args)
         reports[name] = report
-        retry_tasks.extend(json_records(folder / 'retry.jsonl'))
+        retry_tasks.extend(remaining_tasks(folder, tasks, report, runner, completed))
+        if cached:
+            continue
         save_full_progress(directory, meta, reports, retry_tasks)
         print(json_line(dict(wave=name, completed=report['completed'], failed=report['failed'],
                              wall_seconds=report['wall_seconds'])), flush=True)
-    if retry_tasks:
-        folder = directory / 'retry_wave'
+    folder = directory / 'retry_wave'
+    if retry_tasks and (worker is not None or (folder/'wave_summary.json').is_file()):
         folder.mkdir(exist_ok=True)
-        reports[folder.name] = finish_wave(folder, retry_tasks, runner, partial(worker, max_attempts=1), args)
-        retry_tasks = list(json_records(folder / 'retry.jsonl'))
+        retry_worker = partial(worker, max_attempts=1) if worker is not None else None
+        reports[folder.name] = finish_wave(folder, retry_tasks, runner, retry_worker, args)
+        retry_tasks = remaining_tasks(folder, retry_tasks, reports[folder.name], runner, completed)
+    pending = {task['question_id'] for task in retry_tasks}
+    if len(pending) != len(retry_tasks) or completed & pending or completed | pending != frozen:
+        raise ValueError('全扫完成题与待重试题存在交集、漏题或重号')
     report = save_full_progress(directory, meta, reports, retry_tasks, final=True)
     print(json_line({key: report[key] for key in ('total', 'completed', 'merged', 'retry_remaining',
                                                  'waves_finished', 'wall_seconds')}), flush=True)
@@ -480,11 +521,7 @@ def run_full(directory, meta, runner, worker, args):
 
 
 def frozen_prompt():
-    # Allow only the line-ending conversion made by a Windows checkout.
-    prompt = PROMPT.read_bytes().replace(b'\r\n', b'\n')
-    if sha256(prompt).hexdigest() != PROMPT_SHA256:
-        raise ValueError('生产提示词与冻结 SHA256 不符')
-    return prompt
+    return prompt_bytes(PROMPT, PROMPT_SHA256)
 
 
 def locked_scan(args):
@@ -512,15 +549,11 @@ def locked_scan(args):
                              wave_count=len(meta['waves']), priority_counts=meta.get('priority_counts'),
                              group_counts=meta.get('group_counts'))), flush=True)
         return 0
-    final_path = directory / 'final_scan_summary.json'
-    if args.mode == 'full' and final_path.exists():
-        final = json.loads(final_path.read_bytes())
-        print(json_line({key: final[key] for key in ('total', 'completed', 'merged', 'retry_remaining',
-                                                    'waves_finished', 'wall_seconds')}), flush=True)
-        return int(bool(final['retry_remaining']))
-    binary = executable(seat.engine)
     text = prompt.decode('utf-8')
     runner = BatchRunner(text, vocabulary, topics, args.timeout)
+    if args.mode == 'full' and (directory / 'final_scan_summary.json').exists():
+        return run_full(directory, meta, runner, None, args)
+    binary = executable(seat.engine)
     worker = partial(annotate, seat=seat, prompt=text, vocabulary=vocabulary, topics=topics,
                      timeout=args.timeout, binary=binary)
     if args.mode == 'full':
@@ -551,7 +584,8 @@ def locked_scan(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', required=True, choices=MODES)
+    parser.add_argument('--mode', required=True, choices=MODES,
+                        help='stale 离线核对题卡变化，untagged 核对无关联题。配合 --prepare-only 在本机备批')
     parser.add_argument('--model', help='本机 Codex CLI 可用的模型名，续跑须与冻结记录一致')
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--batch-size', type=int, default=15, choices=(15, 20))
@@ -563,10 +597,6 @@ def main():
     parser.add_argument('--reuse-batch', type=Path, help='复用已冻结的 batch500 任务与原始抽样记录')
     parser.add_argument('--prepare-only', action='store_true')
     args = parser.parse_args()
-    try:
-        args.model = scan_model(args.model)
-    except (OSError, ValueError, argparse.ArgumentTypeError) as exc:
-        parser.error(str(exc))
     if args.workers < 1 or args.timeout <= 0 or args.wave_size < 1:
         parser.error('并发数、波次大小与超时须为正数')
     if args.auto_merge and args.mode != 'full':
@@ -574,6 +604,22 @@ def main():
     if args.reuse_batch and (args.mode != 'batch500' or not args.out_dir
                              or args.reuse_batch.resolve() == args.out_dir.resolve()):
         parser.error('--reuse-batch 仅支持 batch500，须指定不同的 --out-dir')
+    if args.mode in ('stale', 'untagged'):
+        if args.model:
+            parser.error(f'{args.mode} 仅本机核对和备批，无需指定模型')
+        directory = args.out_dir.resolve() if args.out_dir else None
+        if args.prepare_only and directory is None:
+            directory = SHARDS / MODES[args.mode]
+        try:
+            report = offline_review(args.mode, directory, args.prepare_only, args.wave_size)
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+            parser.exit(1, f'本机复核失败：{exc}\n')
+        print(json_line(report))
+        return 0
+    try:
+        args.model = scan_model(args.model)
+    except (OSError, ValueError, argparse.ArgumentTypeError) as exc:
+        parser.error(str(exc))
     SHARDS.mkdir(exist_ok=True)
     # A local SQLite lock is released even when the scanning process is interrupted.
     try:

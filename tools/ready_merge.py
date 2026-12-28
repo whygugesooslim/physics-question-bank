@@ -1,25 +1,24 @@
 """Review extraction shards and publish complete cards without revising live cards."""
 from collections import Counter, defaultdict
+from contextlib import suppress
 import json
 from pathlib import Path
-import re
-import shutil
+from tempfile import TemporaryDirectory
 from unicodedata import normalize
 
-from card_store import corrected_identities, card_directory, read_card
-from ingest_docx import (all_runs, answer_fingerprint, asset_refs, card_identity, digest,
+from card_content import asset_refs, has_content, has_prompt, missing_figure_reference
+from card_store import corrected_identities, card_directory, read_card, reusable_card
+from ingest_docx import (answer_fingerprint, card_identity, digest,
                          has_family_version, insert_card, load_staged, materialize_family,
-                         embedded_choice, missing_figure_reference, record_source, visible, write_card)
+                         embedded_choice, record_source, write_card)
 from init_db import ROOT, config, connect
 from merge_profiles import load_profiles
 from profile_rules import (PROFILE_COLUMNS, ProfileError, get_active_rubric_version,
                            require_active_rubric_version, validate_whole_profile)
-from merge_solutions import (ANSWER_WARNINGS, MISSING_ISSUES, compare_answer, load_inputs,
-                             prepare_solution, text_for)
+from merge_solutions import ANSWER_WARNINGS, MISSING_ISSUES, compare_answer, load_inputs, prepare_solution
 
 TOPIC_PENDING = '主板块待核'
 ATTACHABLE_ISSUES = MISSING_ISSUES | {TOPIC_PENDING}
-PLACEHOLDER = re.compile(r'(?:略|见解析|见原卷(?:评分解答)?|待补|无)')
 
 
 def source_key(source):
@@ -39,12 +38,6 @@ def verified_assets(card, folder):
             raise ValueError(f'附件校验失败：{path}')
         assets[rel.name] = raw
     return assets
-
-
-def has_content(items):
-    runs = list(all_runs(items))
-    return visible(runs) and (any(run['kind'] != 'text' for run in runs)
-                              or not PLACEHOLDER.fullmatch(text_for(items)))
 
 
 def compare_standard(reference, candidate):
@@ -91,8 +84,8 @@ def assess(card, topic, known_topics, submissions, profile, version):
         issues.add(TOPIC_PENDING)
     else:
         card['topic_name'] = known_topics[card['topic_code']]
-    if not any(has_content(blocks) for blocks in [card['stem'], *(p['blocks'] for p in card['parts'])]):
-        issues.add('题干为空')
+    if not has_prompt(card['stem'], card['parts'], card['options']):
+        issues.add('题干、小问或选项为空或含占位内容')
     if missing_figure_reference(card):
         issues.add('题面引用插图但学生版无图，须核对题图归属或文字替代内容')
     if embedded_choice(card):
@@ -214,28 +207,38 @@ def merge_ready(shards, topics, profile_paths, solution_paths, *, preview):
         db.execute('BEGIN' if preview else 'BEGIN IMMEDIATE')
         require_active_rubric_version(db, version)
         results, publications, attachments = review_batch(db, grouped, topics, known_topics, submissions, profiles, version)
+        versioned = has_family_version(db)
+        for card, assets, profile in publications:
+            validate_whole_profile(dict(zip(PROFILE_COLUMNS, profile)), expected_version=version)
+            materialize_family(card, versioned=versioned, assets=assets, db=db)
+            if db.execute('SELECT 1 FROM questions WHERE id=?', (card['id'],)).fetchone():
+                raise ValueError(f"待发布题卡 ID 已登记其他正文：{card['id']}")
+            reusable_card(card_directory(card['id']), card, assets)
         if not preview:
-            versioned = has_family_version(db)
             columns = ','.join(PROFILE_COLUMNS)
             marks = ','.join('?' for _ in PROFILE_COLUMNS)
             created = []
             try:
                 for card, assets, profile in publications:
-                    validate_whole_profile(dict(zip(PROFILE_COLUMNS, profile)), expected_version=version)
-                    materialize_family(card, versioned=versioned, assets=assets, db=db)
                     folder = card_directory(card['id'])
-                    if folder.exists():
-                        raise ValueError(f'待发布题卡目录已存在：{folder}')
-                    write_card(card, assets, folder.parent)
-                    created.append(folder)
+                    if write_card(card, assets, folder.parent):
+                        created.append((folder, card, assets))
+                    elif not reusable_card(folder, card, assets):
+                        raise ValueError(f'待发布题卡目录已变动：{folder}')
                     insert_card(db, card, versioned=versioned)
                     db.execute(f'INSERT INTO question_profiles({columns}) VALUES ({marks})', profile)
                 for attachment in attachments:
                     record_source(db, attachment)
                 db.commit()
-            except Exception:
-                for folder in created:
-                    shutil.rmtree(folder)
+            except BaseException:
+                # Once SQLite releases the writer lock another transaction may own these cards.
+                if db.in_transaction:
+                    for folder, card, assets in created:
+                        with suppress(OSError, ValueError):
+                            if reusable_card(folder, card, assets):
+                                # A second interruption must not leave half a card at its public path.
+                                with TemporaryDirectory(dir=folder.parent, prefix='.card-') as stage:
+                                    folder.rename(Path(stage) / folder.name)
                 raise
     return dict(preview=preview, new_cards=len(publications), sources_added=len(attachments),
                 outcomes=dict(Counter(row['outcome'] for row in results)), items=results)

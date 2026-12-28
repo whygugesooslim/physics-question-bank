@@ -10,9 +10,11 @@ from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 
+from card_content import UNVERIFIED_BODY, all_runs, block_text, missing_figure_reference, prompt_blocks
 from card_store import read_card
-from ingest_docx import UNVERIFIED_BODY, all_runs, block_text, missing_figure_reference, prompt_blocks
-from init_db import ensure_student_history_schema, history_coverage, json_line
+from init_db import bank_root, ensure_student_history_schema, history_coverage, json_line, require_bank
+from paper_identity import adopted_questions, question_position
+from student_identity import StudentError, known_student
 
 FACTS = {
     'student_history': ('student', 'pack_number', 'question_id', 'theme', 'used_at'),
@@ -24,18 +26,6 @@ SQLITE_HEADER = b'SQLite format 3\0'
 
 def nonblank(value):
     return isinstance(value, str) and bool(value.strip())
-
-
-def known_student(db, name, tables):
-    """Resolve an existing canonical name or a registered alias on old or new schemas."""
-    if 'students' in tables and db.execute(
-            'SELECT 1 FROM students WHERE student=?', (name,)).fetchone():
-        return name
-    if 'student_aliases' in tables:
-        row = db.execute('SELECT student FROM student_aliases WHERE alias=?', (name,)).fetchone()
-        if row is not None:
-            return row[0]
-    return None
 
 
 @contextmanager
@@ -120,6 +110,17 @@ def snapshot(path):
         facts = {table: sorted((dict(row) for row in old.execute(f'SELECT * FROM {table}')),
                                key=lambda row: json_line(json_safe(row))) if table in tables else []
                  for table in FACTS}
+        # Validate source IDs before mapping. Keep the original evidence and snapshot hash intact.
+        invalid_facts = {}
+        if 'packs' in tables:
+            for table, rows in facts.items():
+                for index, row in enumerate(rows):
+                    number = row.get(FACTS[table][1])
+                    try:
+                        paper = adopted_questions(old, row.get('student'), number)
+                        question_position(paper, number, row.get('question_id'))
+                    except ValueError as exc:
+                        invalid_facts[table, index] = str(exc)
         students = sorted((json_safe(dict(row)) for row in old.execute('SELECT student FROM students')),
                           key=json_line) if 'students' in tables else []
         identities = {row.get('question_id') for rows in facts.values() for row in rows
@@ -138,13 +139,17 @@ def snapshot(path):
                                            for table, rows in facts.items()},
                    questions={key: json_safe(row) for key, row in questions.items()},
                    locators={key: [json_safe(row) for row in rows] for key, rows in locators.items()})
-    return students, facts, questions, locators, hashlib.sha256(json_line(payload).encode()).hexdigest()
+    digest = hashlib.sha256(json_line(payload).encode()).hexdigest()
+    return students, facts, questions, locators, digest, invalid_facts
 
 
-def _complete_text_stem(ident, relpath, stem):
+def _complete_text_stem(db, ident, relpath, stem):
     """The figure flag used for search cannot establish a lossless text-only prompt."""
+    root = bank_root(db)
+    if root is None:
+        return False
     try:
-        card = read_card(ident, relpath)
+        card = read_card(ident, relpath, root=root)
         if (card['question_type'] != '计算' or card['options'] or any(p.get('options') for p in card['parts'])
                 or card.get('source_visual') or UNVERIFIED_BODY.intersection(card.get('issues', ()))
                 or missing_figure_reference(card)):
@@ -196,7 +201,7 @@ def match_question(db, ident, old, locators, mapping):
                   source.get('year'), source.get('year'), source.get('region'), source.get('region'), stem)))
         if len(matches) == 1:
             candidate, relpath = next(iter(matches.items()))
-            if _complete_text_stem(candidate, relpath, stem):
+            if _complete_text_stem(db, candidate, relpath, stem):
                 return candidate
     if ident in mapping:
         target = mapping[ident]['target']
@@ -241,7 +246,7 @@ def plan_import(db, sources, mappings, report_path, now):
     pending, summaries, unresolved, coverages = {}, {}, [], {}
     for source_id, path in sources.items():
         try:
-            names, facts, questions, locators, digest = snapshot(path)
+            names, facts, questions, locators, digest, invalid_facts = snapshot(path)
         except sqlite3.Error as exc:
             raise ValueError(f'无法读取来源 {source_id}（{path}）：{exc}') from exc
         mapping = mappings.get(source_id, {})
@@ -273,7 +278,10 @@ def plan_import(db, sources, mappings, report_path, now):
         def candidate(raw):
             if nonblank(raw):
                 name = raw.strip()
-                resolved = known_student(db, raw, tables)
+                try:
+                    resolved = known_student(db, raw, tables)
+                except StudentError:
+                    return None  # Preserve an ambiguous row without assigning it to either student.
                 if resolved:
                     return resolved
                 if name in keys or existing_student(name):
@@ -300,12 +308,14 @@ def plan_import(db, sources, mappings, report_path, now):
             columns = FACTS[table]
             where = ' AND '.join(f'{name}=?' for name in columns[:3])
             select = f'SELECT {",".join(columns)} FROM {table} WHERE {where}'
-            for raw in rows:
+            for index, raw in enumerate(rows):
                 student, current = None, None
                 legacy_name = raw.get('student')
                 try:
                     student = student_name(legacy_name)
                     per_student[student] += 0
+                    if (table, index) in invalid_facts:
+                        raise ValueError(invalid_facts[table, index])
                     ident = raw.get('question_id')
                     target = match_question(db, ident, questions.get(ident, {}), locators.get(ident, []),
                                             question_map)
@@ -316,6 +326,11 @@ def plan_import(db, sources, mappings, report_path, now):
                         row = db.execute(select, values[:3]).fetchone()
                         current = tuple(row) if row is not None else None
                     if current is None:
+                        if 'packs' in tables:
+                            paper = adopted_questions(db, student, values[1])
+                            if table == 'student_history' and paper is not None:
+                                raise ValueError(f'旧用题历史与已采用包同号：{values[1]}')
+                            question_position(paper, values[1], target)
                         pending[key] = values
                         outcomes['inserted'] += 1
                     elif current == values:
@@ -344,27 +359,107 @@ def plan_import(db, sources, mappings, report_path, now):
     return pending, dict(sources=summaries, students=students, unresolved=unresolved)
 
 
-def backup_database(database):
-    folder = database.parent / 'history_backups'
-    folder.mkdir(exist_ok=True)
-    target = folder / f'{database.name}.{date.today().isoformat()}.sqlite3'
-    if not target.exists():
-        with NamedTemporaryFile(dir=folder, suffix='.tmp', delete=False) as handle:
-            temp = Path(handle.name)
+@contextmanager
+def _backup_lock(path):
+    """Keep one small verification stamp under a process lock released on close."""
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        raise ValueError('恢复点锁须为独立的普通文件')
+    with path.open('a+b') as handle:
+        handle.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield handle
+
+
+def _backup_stamp(path):
+    if path.is_symlink():
+        raise ValueError('恢复点不能是符号链接')
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return json_line([path.name, info.st_dev, info.st_ino, info.st_size,
+                      info.st_mtime_ns, info.st_ctime_ns]).encode()
+
+
+def _valid_backup(path):
+    try:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+            require_bank(db)
+            return db.execute('PRAGMA integrity_check(1)').fetchone() == ('ok',)
+    except ValueError:
+        return False
+    except sqlite3.DatabaseError as exc:
+        # Permission and I/O errors do not establish corruption.
+        if (getattr(exc, 'sqlite_errorcode', 0) & 255) not in (sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT):
+            raise
+        return False
+
+
+def _install_backup(source, target):
+    def check_lock(status, remaining, total):
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise sqlite3.OperationalError('备份时数据库被锁定，请结束其他写入后重试')
+
+    with NamedTemporaryFile(dir=target.parent, suffix='.tmp', delete=False) as handle:
+        temp = Path(handle.name)
+    try:
+        with closing(sqlite3.connect(temp)) as copy:
+            source.backup(copy, progress=check_lock)
+        if not _valid_backup(temp):
+            raise ValueError('新恢复点未通过完整性检查，已中止写入')
+        if target.exists():
+            target.rename(target.with_name(f'{target.name}.damaged-{temp.stem}'))
+        temp.rename(target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _prune_backups(folder, database, target):
+    older = []
+    for path in folder.iterdir():
+        if path == target or not path.name.startswith(database.name + '.') or path.is_symlink():
+            continue
         try:
-            with read_only(database) as source, closing(sqlite3.connect(temp)) as copy:
-                def check_lock(status, remaining, total):
-                    if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                        raise sqlite3.OperationalError('备份时数据库被锁定，请结束其他写入后重试')
-                source.backup(copy, progress=check_lock)
-            temp.replace(target)
-        finally:
-            temp.unlink(missing_ok=True)
-    prefix = database.name + '.'
-    backups = sorted(path for path in folder.glob(f'{database.name}.????-??-??.sqlite3')
-                     if path.name.removeprefix(prefix).removesuffix('.sqlite3').replace('-', '').isdigit())
-    for old in backups[:-30]:
-        old.unlink()
+            day = date.fromisoformat(path.name[len(database.name) + 1:-8])
+        except ValueError:
+            continue
+        if path.name == f'{database.name}.{day.isoformat()}.sqlite3' and path.is_file():
+            older.append(path)
+    for path in sorted(older)[:-29]:
+        path.unlink()
+
+
+def backup_database(database):
+    """Save the first committed state of the day, before the caller writes or runs DDL."""
+    database = Path(database).resolve(strict=True)
+    folder = database.parent / 'history_backups'
+    if folder.is_symlink():
+        raise ValueError('恢复点须在当前主库目录内')
+    target = folder / f'{database.name}.{date.today().isoformat()}.sqlite3'
+    # Closing a plain file handle can release this process's SQLite locks on POSIX.
+    # Let SQLite manage all handles on the active database, including WAL readers.
+    with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as source:
+        require_bank(source)
+        folder.mkdir(mode=0o700, exist_ok=True)
+        with _backup_lock(folder / f'.{database.name}.lock') as state:
+            stamp = _backup_stamp(target)
+            if stamp and (not target.is_file() or target.samefile(database)):
+                raise ValueError('恢复点须为与主库分离的普通文件')
+            if stamp and stamp == state.read(1024):
+                return target
+            if not stamp or not _valid_backup(target):
+                _install_backup(source, target)
+                stamp = _backup_stamp(target)
+            _prune_backups(folder, database, target)
+            state.seek(0)
+            state.truncate()
+            state.write(stamp)
+    return target
 
 
 def migrate_history(db, *, database, root, source, mapping, report, apply):
@@ -382,6 +477,8 @@ def migrate_history(db, *, database, root, source, mapping, report, apply):
     if not apply:
         return result
 
+    if result['students']:
+        backup_database(database)
     folder.mkdir(parents=True, exist_ok=False)
     with (folder / 'report.json').open('x', encoding='utf-8') as handle:
         handle.write(json_line(result) + '\n')
@@ -389,7 +486,6 @@ def migrate_history(db, *, database, root, source, mapping, report, apply):
         os.fsync(handle.fileno())
     if not result['students']:
         return result
-    backup_database(database)
     ensure_student_history_schema(db)
     for table in FACTS:
         columns = FACTS[table]

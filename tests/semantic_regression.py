@@ -1,6 +1,7 @@
 """Verify semantic ranking, hard-filter order and offline fallback in an isolated bank."""
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from hashlib import sha256
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -9,8 +10,14 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+from zipfile import ZipFile
 
-from _test_setup import ROOT
+from _test_setup import IGNORE_LOCAL, ROOT
+import build_semantic_index as semantic
+import card_store
+import init_db
 from build_concepts import read_vocab, sync_vocab
 from build_semantic_index import bigrams, fts5_available
 from init_db import BANK_META, SCHEMA
@@ -167,6 +174,109 @@ def test_queries(root, force):
     assert query('动量', '--up-to', 'P6', '--id', IDS['momentum'])['items'] == []
 
 
+def test_card_recovery(root):
+    db_path = root/'db/physics_bank.sqlite3'
+    index = db_path.with_name('semantic_index.sqlite3')
+    active = root/f"cards/{IDS['options']}/revisions/current/card.json"
+    hidden = active.rename(active.with_suffix('.saved'))
+    cli(root, 'build_semantic_index')
+    with closing(sqlite3.connect(index)) as sidecar:
+        missing = json.loads(sidecar.execute("SELECT value FROM metadata WHERE key='missing_cards'").fetchone()[0])
+    assert set(missing) == {active.relative_to(root).as_posix(), f"cards/{IDS['inline']}/card.json"}
+    # On an unchanged revision only the two missing paths may need a filesystem probe.
+    probes = []
+    is_file = Path.is_file
+
+    def probe(path):
+        if path.is_relative_to(root/'cards'):
+            probes.append(path.relative_to(root).as_posix())
+        return is_file(path)
+
+    with (closing(sqlite3.connect(db_path)) as db, patch.object(Path, 'is_file', probe),
+          patch.object(semantic, 'read_card', side_effect=AssertionError('unexpected card read')),
+          patch.object(semantic, 'corpus_digest', side_effect=AssertionError('unexpected corpus scan'))):
+        assert IDS['inline'] in semantic.semantic_scores(db, '酒精灯', False)
+        assert sorted(probes) == sorted(missing)
+    hidden.rename(active)
+    restored = cli(root, 'query_bank', '--semantic', '光电门', '--json', '--limit', '1')
+    assert '已恢复' in restored.stderr.decode() and json.loads(restored.stdout)[0]['id'] == IDS['options']
+    cli(root, 'build_semantic_index')
+    inline = root/f"cards/{IDS['inline']}/card.json"
+    inline.parent.mkdir()
+    block = dict(kind='paragraph', runs=[dict(kind='text', value='游标卡尺')])
+    inline.write_text(json.dumps(dict(id=IDS['inline'], options=[dict(blocks=[block])])), encoding='utf-8')
+    restored = cli(root, 'query_bank', '--semantic', '游标卡尺', '--json', '--limit', '1', force=True)
+    assert '已恢复' in restored.stderr.decode() and json.loads(restored.stdout)[0]['id'] == IDS['inline']
+    cli(root, 'build_semantic_index')
+    assert '过期' not in cli(root, 'query_bank', '--semantic', '游标卡尺').stderr.decode()
+
+
+def test_bank_binding(base):
+    from build_exam import load_items, render_word
+    from check_env import report_paths
+    from check_pack import freeze_manual
+    from pack_lock import PackError, delivery_root, validated_snapshot
+    from pack_selection_regression import paragraph, question
+
+    a, b, lock = base/'甲库', base/'乙库', base/'只读重印'
+    for root, word in ((a, '烧杯'), (b, '秒表')):
+        (root/'db').mkdir(parents=True)
+        with closing(sqlite3.connect(root/'db/alternate.sqlite3')) as db, db:
+            db.executescript(SCHEMA)
+            db.execute(BANK_META)
+            db.execute("INSERT INTO bank_meta VALUES ('active_rubric_version','4d-v2')")
+            ident = question(db, root, 1, 'family', image=root == b)
+            db.execute("UPDATE questions SET stem_text='器材 A. 量筒 B. 弹簧秤'")
+            file = root/'cards'/ident/'card.json'
+            card = json.loads(file.read_bytes())
+            card['options'] = [dict(label='A', blocks=[paragraph(word)])]
+            file.write_text(json.dumps(card), encoding='utf-8')
+
+    path = b/'db/alternate.sqlite3'
+    other = a/'db/alternate.sqlite3'
+    default_index = path.with_name('semantic_index.sqlite3')
+    default_index.write_bytes(b'default bank index')
+    with patch.object(card_store, 'ROOT', a), patch.object(init_db, 'DB', path):
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
+            db.execute('ATTACH DATABASE ? AS other', (other.as_uri()+'?mode=ro',))
+            assert init_db.bank_root(db.cursor()) == b
+            with redirect_stderr(StringIO()):
+                assert ident in semantic.semantic_scores(db, '秒表', False)
+                assert not semantic.semantic_scores(db, '烧杯', False)
+            report = semantic.build_index()
+            assert Path(report['index']) == b/'db/alternate.sqlite3.semantic_index.sqlite3'
+            assert default_index.read_bytes() == b'default bank index'
+            assert not list((a/'db').glob('*semantic_index.sqlite3'))
+            with patch.object(semantic, 'read_card', side_effect=AssertionError('expected cached options')):
+                assert ident in semantic.semantic_scores(db, '秒表', False)
+                assert not semantic.semantic_scores(db, '烧杯', False)
+            with redirect_stdout(StringIO()) as output:
+                report_paths(db)
+            for value in (ROOT, path, b/'cards', report['index'], delivery_root(ROOT), '4d-v2',
+                          sys.executable, sys.base_prefix):
+                assert str(value) in output.getvalue()
+            [(loaded, folder)] = load_items(db, [ident], set())
+            assert loaded['options'] == card['options'] and folder == b/'cards'/ident
+            freeze_manual(db, [ident], lock, theme='归属验证', pack_number='01')
+            for target in (':memory:', base/'loose.sqlite3'):
+                with closing(sqlite3.connect(target)) as loose, redirect_stderr(StringIO()):
+                    db.backup(loose)
+                    assert ident in semantic.semantic_scores(loose, '量筒', False)
+                    assert not semantic.semantic_scores(loose, '烧杯', False)
+                    with TestCase().assertRaisesRegex(ValueError, '题卡目录'):
+                        load_items(loose, [ident], set())
+                    with TestCase().assertRaisesRegex(PackError, '题卡目录'):
+                        freeze_manual(loose, [ident], base/'invalid', theme='无根目录')
+                    assert not (base/'invalid').exists()
+    a.rename(base/'offline-a')
+    b.rename(base/'offline-b')
+    _, items = validated_snapshot(lock/'pack_lock.json')
+    render_word(items, '归属验证', base/'offline.docx', False, number=1)
+    with ZipFile(base/'offline.docx') as archive:
+        xml = archive.read('word/document.xml').decode()
+        assert '秒表' in xml and '烧杯' not in xml and any(p.startswith('word/media/') for p in archive.namelist())
+
+
 def main():
     assert list(bigrams('动量守恒')) == ['动量', '量守', '守恒']
     assert list(bigrams('力；ELISA 0.5 × Ω')) == ['力', 'elisa', '0d5', 'symd7', 'ω']
@@ -174,9 +284,10 @@ def main():
         root = Path(folder).resolve()
         (root/'tools').mkdir()
         (root/'db').mkdir()
-        for tool in ('init_db', 'profile_rules', 'card_store', 'build_concepts', 'build_semantic_index', 'query_bank'):
+        for tool in ('init_db', 'profile_rules', 'card_store', 'build_concepts', 'build_semantic_index', 'query_bank',
+                     'student_identity'):
             shutil.copyfile(ROOT/f'tools/{tool}.py', root/f'tools/{tool}.py')
-        shutil.copytree(ROOT/'config', root/'config')
+        shutil.copytree(ROOT/'config', root/'config', ignore=IGNORE_LOCAL)
         db_path = root/'db/physics_bank.sqlite3'
         seed(root, db_path)
         index = db_path.with_name('semantic_index.sqlite3')
@@ -215,6 +326,7 @@ def main():
         indexed = cli(root, 'query_bank', *query)
         assert indexed.stdout == unchanged.stdout and indexed.stderr == unchanged.stderr
         assert '过期' not in indexed.stderr.decode()
+        test_card_recovery(root)
 
         # With no FTS5 table, automatically take the Python route without the test flag.
         with closing(sqlite3.connect(index)) as sidecar, sidecar:
@@ -253,6 +365,7 @@ def main():
             db.execute('UPDATE questions SET stem_text=? WHERE id=?', ('真空镊子', IDS['electric']))
         fresh = cli(root, 'query_bank', '--semantic', '真空镊子', '--json', '--limit', '1')
         assert '过期' in fresh.stderr.decode() and json.loads(fresh.stdout)[0]['id'] == IDS['electric']
+        test_bank_binding(root/'dual')
 
     print('semantic bigrams, alias and option recall, byte compatibility, strict filters, pagination and Python BM25 passed')
 

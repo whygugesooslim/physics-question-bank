@@ -10,11 +10,11 @@ from tempfile import TemporaryDirectory
 
 from PIL import Image
 
-from build_semantic_index import (INDEX, TOKENIZER_VERSION, build_index, corpus_digest,
+from build_semantic_index import (INDEX_NAME, TOKENIZER_VERSION, build_index, corpus_digest,
                                   document_rows, vocabulary_for)
 from card_store import card_directory, read_card
 from init_db import BANK_META, DB, ROOT, SAMPLE_ROOT, SCHEMA, config, connect, json_line
-from pack_lock import card_material
+from pack_lock import _card_material
 from profile_rules import V2, get_active_rubric_version, validate_whole_profile
 
 PRIVATE_TABLES = ('students', 'student_aliases', 'student_progress', 'student_results',
@@ -68,6 +68,9 @@ def extract(root, year):
         db.executescript(SCHEMA + BANK_META + ';')
         db.execute("ATTACH DATABASE ? AS src", (DB.as_uri() + '?mode=ro',))
         db.execute('BEGIN')
+        for table in PRIVATE_TABLES:
+            require(not db.execute(f'SELECT 1 FROM src.{table} LIMIT 1').fetchone(),
+                    '仅可从已脱敏的完整库重建示例，日常教学库请使用 --check')
         db.execute("""CREATE TEMP TABLE chosen AS SELECT DISTINCT question_id FROM src.question_sources
                       WHERE pool='05' AND year=?""", (year,))
         require(db.execute('SELECT 1 FROM chosen').fetchone(), f'05 池没有 {year} 年真题')
@@ -93,7 +96,7 @@ def extract(root, year):
             card.update(source=card_source(db, ident), issues=[])
             folder = card_directory(ident, root=root)
             folder.mkdir(parents=True)
-            card_material(card, card_directory(ident), folder)
+            _card_material(card, card_directory(ident), folder)
             (folder / 'card.json').write_bytes((json_line(card) + '\n').encode())
             db.execute('UPDATE main.questions SET card_relpath=? WHERE id=?',
                        (f'cards/{ident}/card.json', ident))
@@ -101,10 +104,10 @@ def extract(root, year):
 
 
 def verify(root, year):
-    expected = {root / 'db' / DB.name, root / 'db' / INDEX.name}
+    expected = {root / 'db' / DB.name, root / 'db' / INDEX_NAME}
     topics = {item['code'] for item in config()['topics']}
     with closing(connect(readonly=True, root=root)) as db, closing(
-            sqlite3.connect((root / 'db' / INDEX.name).as_uri() + '?mode=ro', uri=True)) as index:
+            sqlite3.connect((root / 'db' / INDEX_NAME).as_uri() + '?mode=ro', uri=True)) as index:
         for conn in (db, index):
             require(conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
                     and not conn.execute('PRAGMA foreign_key_check').fetchone(), '数据库或外键异常')
@@ -139,7 +142,7 @@ def verify(root, year):
             require(card['status'] == 'ready' and card['answer'] and card['solution'] and
                     all(card[k] == row[k] for k in CARD_META), f'{ident} 题卡与主库不一致')
             expected.add(folder / 'card.json')
-            for rel in card_material(card, folder)[1]:
+            for rel in _card_material(card, folder)[1]:
                 path = folder / rel
                 expected.add(path)
                 with Image.open(path) as image:

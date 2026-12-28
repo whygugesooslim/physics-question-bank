@@ -28,6 +28,31 @@ def card_directory(ident, *, root=None):
     return directory
 
 
+def reusable_card(folder, card, assets):
+    """Recognize only a complete write_card installation left before SQL commit."""
+    if not folder.exists() and not folder.is_symlink():
+        return False
+    expected = {'card.json', 'assets'} if assets else {'card.json'}
+    if (folder.is_symlink() or not folder.is_dir() or folder.resolve() != folder
+            or {path.name for path in folder.iterdir()} != expected):
+        raise ValueError(f'待发布题卡目录缺少文件或含其他内容：{folder}')
+    path = folder / 'card.json'
+    data = json_line(card).encode('utf-8')
+    if (path.is_symlink() or not path.is_file()
+            or path.read_bytes() not in (data + b'\n', data + b'\r\n')):
+        raise ValueError(f'待发布题卡内容不一致：{path}')
+    if assets:
+        directory = folder / 'assets'
+        if (directory.is_symlink() or not directory.is_dir() or directory.resolve() != directory
+                or {path.name for path in directory.iterdir()} != assets.keys()):
+            raise ValueError(f'待发布题卡的附件目录不一致：{directory}')
+        for name, raw in assets.items():
+            path = directory / name
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != raw:
+                raise ValueError(f'待发布题卡的附件内容不一致：{path}')
+    return True
+
+
 def read_card(ident, relpath, *, root=None):
     folder = card_directory(ident, root=root)
     path = ((root or ROOT) / relpath).resolve(strict=True)

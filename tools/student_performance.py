@@ -5,29 +5,11 @@ from datetime import datetime, timezone
 import json
 from math import isfinite
 
-from student_events import StudentError, resolve_student, taught_scope
+from student_events import taught_scope
+from student_identity import StudentError, resolve_existing_student
 
 ASSISTANCE = ('independent', 'assisted', 'unknown')
 TITLE = '主考点作答表现与薄弱线索'
-
-
-def resolve_existing_student(db, student):
-    """Recognize older canonical keys that predate the students profile row."""
-    try:
-        name = resolve_student(db, student)
-    except StudentError as exc:
-        if exc.code != 'STUDENT_UNRESOLVED':
-            raise
-        name, error = None, exc
-    if name == student:
-        return name
-    for table in ('student_history', 'student_results'):
-        if (db.execute(f'PRAGMA table_info({table})').fetchone() is not None
-                and db.execute(f'SELECT 1 FROM {table} WHERE student=? LIMIT 1', (student,)).fetchone()):
-            return student
-    if name is None:
-        raise error
-    return name
 
 
 def progress_scope(db, student):

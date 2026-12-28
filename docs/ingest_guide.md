@@ -7,19 +7,15 @@
 两个合并入口（`tools/merge_cards.py`、`tools/merge_vision_cards.py`）执行严格发布，满足以下全部条件的新题才写入正式库：
 
 1. 状态为 `ready`，具备有效板块码（`P1`–`P17`，见 [taxonomy.json](../config/taxonomy.json)）。
-2. 题干、标准答案、解析均非空且非占位文本。
+2. 题干（含实际小问和选项）、标准答案、解析均须有实质内容。公式、插图和独立成题的小问可以构成题面。“待补”“待核”“见原卷评分解答”等占位内容须补齐，旧题补解析也执行这一检查。
 3. 具备活动版本的完整、已评级整题画像。活动版本以主库 `bank_meta.active_rubric_version` 为准。
 4. 命中现库同题时仅追加新出处、不重复建卡；同题答案冲突或信息待核的条目留在隔离分片，不覆盖现库。
 
 不完整的新题留在隔离分片，`--allow-non-ready` 已移除。主库已有的不完整旧题可按情况使用 `merge_solutions.py` 补解析或视觉合并的 `--repair-formulas` 修复公式。旧命令中的 `--shard-only` 和 `--ready-only` 保留为兼容写法，不改变行为。
 
+Word 或文本 PDF 发布中断后，可用原分片和相同参数重新预检。主库尚未登记、题卡和全部引用素材与本次发布完全一致的目录可原样复用。目录有多余文件、缺件或内容不符时，预检和正式发布都会停止，保留原目录供核对。
+
 ## 二、按题源类型执行
-
-Word 导入默认按文档本身解析。若某个版本有已核实的星级图标或错位解析，可在本机 `config/docx_local.json` 中按文件名设置例外。`badges` 将内嵌图片名对应到星级。`delayed_solution` 仅在题池、前后题的年份、地区、题号和解析开头全部匹配时，将错位的解析归回前题。两项都可省略。
-
-```json
-{"示例题集.docx":{"badges":{"image7.jpeg":3},"delayed_solution":{"pool":"05","previous":[2024,"甲地","8"],"current":[2024,"乙地","9"],"prefix":"解析 示例文本"}}}
-```
 
 ### 1. Word 试卷（DOCX）
 
@@ -44,7 +40,7 @@ Word 和文本 PDF 预检发现题面提到插图却无图无表，或非选择�
 
 ### 2. 文本 PDF
 
-先将 [PDF 模板](../config/pdf_sources.example.json) 复制到 `config/pdf_sources.json`，在副本中登记已核对的单栏题面与答案配对卷组，再拆到隔离分片：
+先在 [pdf_sources.json](../config/pdf_sources.json) 登记已核对的单栏题面与答案配对卷组，再拆到隔离分片：
 
 ```sh
 "$PY" tools/ingest_pdf.py "$SOURCE_ROOT" --group "$PDF_GROUP" --shard shards/new_pdf_batch
@@ -78,7 +74,7 @@ Word 和文本 PDF 预检发现题面提到插图却无图无表，或非选择�
 键为题卡 ID，值为 [taxonomy.json](../config/taxonomy.json) 中的主板块码 `P1`–`P17`：
 
 ```json
-{"Q000000000000000000000001": "P11", "Q000000000000000000000002": "P7"}
+{"Q010a4ed680babd7547dc5d73": "P11", "Q25fcbeefdb2d67e0fada567f": "P7"}
 ```
 
 ### 2. 补解析（`--solutions`，JSONL）
@@ -86,7 +82,7 @@ Word 和文本 PDF 预检发现题面提到插图却无图无表，或非选择�
 每行一个 JSON 对象，遵循 [solution_style.json](../config/solution_style.json)（建议不超过 10 段、1,800 字符，按解题需要安排），公式用成对 `$...$` 且在 JSON 中转义反斜杠。**注意字段名为 `solution_blocks`**，`answer_matched` 仅在逐项核对标准答案确认一致时标 `true`：
 
 ```json
-{"question_id":"Q000000000000000000000001","derived_answer":["B"],"solution_blocks":["由洛伦兹力提供向心力，有 $|q|vB=\\frac{mv^2}{r}$。","代入已知条件得 $r=\\frac{mv}{|q|B}$，故选 B。"],"answer_matched":true}
+{"question_id":"Q010a4ed680babd7547dc5d73","derived_answer":["B"],"solution_blocks":["由洛伦兹力提供向心力，有 $|q|vB=\\frac{mv^2}{r}$。","代入已知条件得 $r=\\frac{mv}{|q|B}$，故选 B。"],"answer_matched":true}
 ```
 
 ### 3. 整题四维画像（`--profiles`，JSONL）
@@ -96,7 +92,7 @@ Word 和文本 PDF 预检发现题面提到插图却无图无表，或非选择�
 每行一个 JSON 对象，依据 [taxonomy.json](../config/taxonomy.json) 填写：`info`、`insight`、`integration`、`reasoning_load`、`math_load` 为 `0–3` 整数；`context_role` 取 `functional`、`decorative` 或 `none`；`review_status` 取 `draft` 或 `reviewed`；`overall_level` 取 `L1`–`L5`；`facts`、`key_move`、`after_hint` 须为三条互异非空句子。`skill_tags` 须为标签字符串列表，可为空列表；`execution` 与 `derived_tags` 可省略，由合并工具自动派生：
 
 ```json
-{"question_id":"Q000000000000000000000001","part_id":"","rubric_version":"4d-v2","review_status":"draft","info":1,"insight":2,"integration":1,"reasoning_load":1,"math_load":1,"context_role":"none","facts":"题干给出粒子电性、入射速度与匀强磁场方向。","key_move":"由左手定则判弯向并建立洛伦兹力提供向心力的关系。","after_hint":"代入半径表达式并比较各选项结果。","skill_tags":["洛伦兹力","圆周运动"],"overall_level":"L4"}
+{"question_id":"Q010a4ed680babd7547dc5d73","part_id":"","rubric_version":"4d-v2","review_status":"draft","info":1,"insight":2,"integration":1,"reasoning_load":1,"math_load":1,"context_role":"none","facts":"题干给出粒子电性、入射速度与匀强磁场方向。","key_move":"由左手定则判弯向并建立洛伦兹力提供向心力的关系。","after_hint":"代入半径表达式并比较各选项结果。","skill_tags":["洛伦兹力","圆周运动"],"overall_level":"L4"}
 ```
 
 ### 4. 视觉转卡记录（`merge_vision_cards.py`，JSONL）

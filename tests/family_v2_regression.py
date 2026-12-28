@@ -118,7 +118,7 @@ def bank(folder, *, legacy=False):
     db_path.parent.mkdir(parents=True)
     with (patch.object(init_db, 'DB', db_path), patch.object(init_db, 'ROOT', folder),
           patch.object(card_store, 'ROOT', folder), patch.object(prepare_concept_waves, 'ROOT', folder)):
-        with closing(init_db.connect()) as db, db:
+        with closing(init_db.connect(create=True)) as db, db:
             db.executescript(init_db.SCHEMA)
             if legacy:
                 db.execute('DROP TABLE family_overrides')

@@ -2,13 +2,13 @@
 import argparse
 from contextlib import closing
 from copy import deepcopy
+from datetime import date, datetime
 from functools import lru_cache
 from io import BytesIO
 import json
 from math import ceil
 from pathlib import Path
 import re
-import shutil
 import sqlite3
 import subprocess
 from unicodedata import category
@@ -33,11 +33,13 @@ from layout import (LayoutError, check_answer_space, check_header, header_direct
                     practice_number, resolve_spaces)
 from omml import add_rich
 from layout import font as layout_font
-from pack_lock import PackError, read_json, validated_snapshot
+from pack_lock import PackError, check_delivery_path, delivery_root, read_json, validated_snapshot
+from pack_publish import locked_source, publish_render, render_workspace
 from paper_structure import check_paper
 from profile_rules import ProfileError, get_active_rubric_version, get_whole_profiles, validate_whole_profile
 from mathtype_omml import preview_conversion
 from student_events import StudentError
+from student_performance import resolve_existing_student
 
 # Retain the import used by older callers. None selects LibreOffice at export time.
 SOFFICE = None
@@ -529,6 +531,8 @@ def write_source(doc, card):
     label = short_source(source)
     if not label:
         return
+    if card.get('adapted') is True:
+        label += '（改编）'
     spec = layout()
     p = compact_paragraph(doc.add_paragraph())
     run = p.add_run('出处：' + label)
@@ -674,17 +678,24 @@ def safe_name(s, label='学生和专题'):
 
 
 def load_items(db, ids, seen, *, rubric_version=None):
+    from card_store import ROOT as card_root
+    from init_db import bank_root
+    root = bank_root(db, flat_root=card_root)
+    if root is None:
+        raise ValueError('无法从当前数据库确定题卡目录，不能读取出卷素材')
     version = get_active_rubric_version(db) if rubric_version is None else rubric_version
     profiles = get_whole_profiles(db, ids, rubric_version=version, include_unrated=True)
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
     items=[]
     for ident in ids:
-        row=db.execute("SELECT * FROM questions WHERE id=? AND status='ready'",(ident,)).fetchone()
+        row=cursor.execute("SELECT * FROM questions WHERE id=? AND status='ready'",(ident,)).fetchone()
         if row is None:
             raise ValueError(f'题卡不可出卷：{ident}')
         if row['family_id'] in seen:
             raise ValueError(f'同卷或本生历史有同族题：{ident}')
         seen.add(row['family_id'])
-        card=read_card(ident,row['card_relpath'])
+        card=read_card(ident,row['card_relpath'],root=root)
         if provenance(card)!=row['solution_source'] or card['status']!='ready' or not card['answer']:
             raise ValueError(f'题卡与索引不符：{ident}')
         profile = profiles[ident]
@@ -693,7 +704,7 @@ def load_items(db, ids, seen, *, rubric_version=None):
         except ValueError as exc:
             raise ValueError(f'{exc}（{ident}）') from exc
         card['difficulty'] = profile
-        items.append((card,card_directory(ident)))
+        items.append((card,card_directory(ident,root=root)))
     return items
 
 
@@ -753,13 +764,41 @@ def freeze_draft(ids, out, *, spaces=None, kind='刷题包', root=None, **option
     return out / 'pack_lock.json'
 
 
-def draft_output(student, number, kind='刷题包', *, today=None):
-    """Work drafts land under 交付/_出卷工作稿/<学生或通用>/<卷种>_<编号>_<生成日期>."""
-    directory = header_directory(kind, number, today=today)
-    output = ROOT / '交付' / '_出卷工作稿' / (student or '通用') / directory
-    if not output.resolve().is_relative_to(ROOT):
-        raise ValueError(f'默认工作目录越出项目：{output}')
+def draft_output(student, directory):
+    delivery = delivery_root(ROOT)
+    output = delivery / safe_name(student or '通用', '学生') / directory
+    if not output.resolve().is_relative_to(delivery):
+        raise ValueError(f'默认工作目录越出交付目录：{output}')
     return output
+
+
+def paper_date(path, today):
+    # Keep the printed date and file names stable on later reprints of a saved lock.
+    if today is None and ((path.parent / 'layout_audit.json').is_file()
+                          or path.resolve().parent.is_relative_to(delivery_root(ROOT))):
+        stamp = path.parent.name.rsplit('_', 1)[-1]
+        if re.fullmatch(r'[0-9]{8}', stamp):
+            try:
+                return datetime.strptime(stamp, '%Y%m%d').date()
+            except ValueError:
+                pass
+    return today or date.today()
+
+
+def reprint_output(path, student, directory):
+    """Keep the owner of archived common papers and refile old work drafts by printed title."""
+    delivery = delivery_root(ROOT)
+    folder = path.resolve().parent
+    if folder.is_relative_to(delivery):
+        parts = folder.relative_to(delivery).parts
+        if student is None:
+            if len(parts) == 2 and parts[0] != '_出卷工作稿':
+                student = parts[0]
+            elif len(parts) == 3 and parts[0] == '_出卷工作稿':
+                student = parts[1]
+    elif delivery == ROOT / '交付' or not folder.is_relative_to(ROOT):
+        return folder
+    return draft_output(student, directory)
 
 
 def build_spec_draft(path, output, soffice, *, history_policy=None, today=None):
@@ -768,43 +807,36 @@ def build_spec_draft(path, output, soffice, *, history_policy=None, today=None):
         raise PackError('SPEC_INVALID', 'pack_spec 须为 JSON 对象')
     if history_policy is not None:
         spec['history_policy'] = history_policy
-    if output is None:
-        kind = spec.get('kind') or '刷题包'
-        pack_number = safe_name(spec.get('pack_number'), '包号')
-        number = practice_number(pack_number, spec.get('number'))
-        # Invalid display labels are reported by check_header, never used as paths.
-        if not (type(number) is int and number >= 0 or isinstance(number, str) and number.strip().isdecimal()):
-            number = pack_number
-        output = draft_output(safe_name(spec.get('student'), '学生'), number,
-                              safe_name(kind, '卷种'), today=today)
+    today = today or date.today()
     with closing(connect(readonly=True)) as db:
         db.execute('BEGIN')
-        build_pack(db, spec, output)
-    return render_exam_lock(output / 'pack_lock.json', None, soffice, today=today)
+        if output is None:
+            student = resolve_existing_student(db, safe_name(spec.get('student'), '学生'))
+            number = practice_number(safe_name(spec.get('pack_number'), '包号'), spec.get('number'))
+            if not isinstance(spec.get('theme'), str):
+                raise PackError('SPEC_INVALID', 'theme 须为专题文本')
+            directory = header_directory(safe_name(spec.get('kind', '刷题包'), '卷种'), number,
+                                         spec['theme'], today=today)
+            output = draft_output(student, directory)
+        build_pack(db, spec, output, today=today)
+    return render_exam_lock(output / 'pack_lock.json', output, soffice, today=today)
 
 
-def render_locked(path, snapshot, output, soffice, editions, render, *, rendering, finalize=None,
-                  naming=None):
+def render_locked(path, snapshot, output, soffice, labels, render, *, directory, rendering, finalize=None,
+                  naming=None, input_spec=None):
     """Render and audit in a staging directory, then publish to a work directory."""
-    from pack_audit import AUDIT_NAME, verify_layout_audit, write_layout_audit
+    from pack_audit import AUDIT_NAME, write_layout_audit
+    from question_qa import pack_summary
 
     path = path.resolve()
     lock, items = snapshot
-    output = (output or path.parent).resolve()
+    if output is None:
+        output = draft_output(lock['student'], directory)
+    output = check_delivery_path(output, lock['student'], directory=directory)
+    editions = {role: f'{directory}_{label}' for role, label in labels.items()}
     target_lock = output / 'pack_lock.json'
-    same_snapshot = path.parent == output
-    if target_lock != path and target_lock.exists():
-        existing, _ = validated_snapshot(target_lock)
-        if existing['lock_hash'] != lock['lock_hash']:
-            raise PackError('OUTPUT_EXISTS', f'输出目录已有另一份锁：{target_lock}')
-        same_snapshot = True
     names = [f'{edition}.{ext}' for edition in editions.values() for ext in ('docx', 'pdf')]
-    if not same_snapshot and any((output / name).exists() for name in (*names, AUDIT_NAME, 'cards')):
-        raise PackError('OUTPUT_EXISTS', f'输出目录已有题卡或渲染产物：{output}')
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output.parent, prefix='.render-') as temp:
-        stage = Path(temp)
+    with render_workspace(path, snapshot, output, names, input_spec) as stage:
         work = stage / 'work'
         work.mkdir()
         emitted = {role: [] for role in editions}
@@ -815,47 +847,16 @@ def render_locked(path, snapshot, output, soffice, editions, render, *, renderin
             finalize(work, editions)
         audit = write_layout_audit(work, lock, editions, emitted, rendering=rendering, snapshot_items=items,
                                    tool_versions=versions, extra_warnings=naming or [])
-        if audit['hard_failures'] and same_snapshot:
-            try:
-                verify_layout_audit(output, lock)
-            except PackError:
-                pass  # Publish diagnostics when there is no valid prior render.
-            else:
-                raise PackError('LAYOUT_AUDIT_FAILED', '本次重渲染版面检查硬失败，已保留原产物及审计',
-                                hard_failures=audit['hard_failures'], warnings=audit['warnings'])
-        if not same_snapshot:
-            for item, (_, folder) in zip(lock['ordered_items'], items):
-                dest = (work / item['card_relpath']).parent
-                dest.mkdir(parents=True)
-                shutil.copyfile(folder / 'card.json', dest / 'card.json')
-                for ref in item['asset_digests']:
-                    (dest / ref).parent.mkdir(exist_ok=True)
-                    shutil.copyfile(folder / ref, dest / ref)
-            shutil.copyfile(path, work / target_lock.name)
-            validated_snapshot(work / target_lock.name)
-        if not output.exists():
-            work.rename(output)
-        else:
-            if not same_snapshot:
-                (work / 'cards').rename(output / 'cards')
-            if not target_lock.exists():
-                source_lock = path if same_snapshot else work / target_lock.name
-                with source_lock.open('rb') as original, target_lock.open('xb') as copy:
-                    shutil.copyfileobj(original, copy)
-            for name in names:
-                if (work / name).exists():
-                    (work / name).replace(output / name)
-                elif same_snapshot:
-                    (output / name).unlink(missing_ok=True)
-            (work / AUDIT_NAME).replace(output / AUDIT_NAME)
-    if audit['hard_failures']:
-        raise PackError('LAYOUT_AUDIT_FAILED', f'版面检查硬失败，详见 {output / AUDIT_NAME}',
-                        hard_failures=audit['hard_failures'], warnings=audit['warnings'])
+        previous = publish_render(stage, output, lock, names, audit)
     coverage = lock['history_coverage']
     report = dict(output=str(output), lock=str(target_lock), audit=str(output / AUDIT_NAME),
                   recorded=False, pack_id=lock['pack_id'], lock_hash=lock['lock_hash'],
                   rubric_version=lock['rubric_version'], warnings=audit['warnings'], family_reuse=lock['family_reuse'],
-                  editions={edition: audit['checks'][role]['pdf'] for role, edition in editions.items()})
+                  files=audit['artifacts'],
+                  editions={label: audit['checks'][role]['pdf'] for role, label in labels.items()})
+    report['question_qa'] = pack_summary(lock)
+    if previous:
+        report['previous'] = str(previous)
     if lock['student'] is not None:
         report['history_coverage'] = coverage
     if coverage['policy'] == 'known-only' or lock['student'] is not None and coverage['status'] != 'complete':
@@ -863,7 +864,9 @@ def render_locked(path, snapshot, output, soffice, editions, render, *, renderin
     return report
 
 
-def render_exam_lock(path, output, soffice, *, today=None):
+@locked_source
+def render_exam_lock(path, output, soffice, *, today=None, new_draft=False, input_spec=None):
+    today = paper_date(path, today)
     snapshot = validated_snapshot(path)
     lock, items = snapshot
     configuration = lock['resolved_spec'].get('rendering', {})
@@ -872,6 +875,8 @@ def render_exam_lock(path, output, soffice, *, today=None):
     number = lock['pack_number'] or None
     if template == 'gd-mock':
         number = configuration.get('number', number)
+        kind = configuration.get('kind', '诊断卷' if lock['theme'].endswith('诊断卷') else '模拟卷')
+        topic = configuration['subtitle']
         check_types(items)
         # Only the Guangdong mock follows the paper structure; other templates stay free-form.
         scopes = [item.get('scope_snapshot') or {} for item in lock['ordered_items']]
@@ -880,12 +885,12 @@ def render_exam_lock(path, output, soffice, *, today=None):
 
         def render(items, path, teacher, emitted):
             if configuration.get('show_source') and not teacher:
-                sources = configuration.get('source_snapshot', {})
+                sources = configuration.get('source_snapshot') or {}
                 items = [(dict(card, source=sources.get(card['id']) or card.get('source')), folder)
                          for card, folder in items]
             render_gd_mock(items, configuration['subtitle'], configuration['points'],
                            configuration['spaces'], path, teacher, emitted=emitted,
-                           kind=configuration.get('kind','模拟卷'),
+                           kind=kind,
                            number=number,
                            today=today, warnings=naming,
                            show_source=bool(configuration.get('show_source')))
@@ -904,18 +909,27 @@ def render_exam_lock(path, output, soffice, *, today=None):
         # Locks frozen before answer space became configurable carry no list.
         spaces = configuration.get('spaces') or resolve_spaces(None, len(items))
         number = practice_number(lock['pack_number'], configuration.get('number'))
+        kind = configuration.get('kind', '刷题包')
+        topic = lock['theme']
+        # Early locks predate structured headers. Reuse the archived title when available.
+        if not configuration:
+            archived = re.fullmatch(r'([^_0-9]+)([0-9]+)_(.+)_[0-9]{8}', path.parent.name)
+            if archived and archived[1] in layout()['header']['kinds'] and archived[1] in topic:
+                kind, number, topic = archived.groups()
 
         def render(items, path, teacher, emitted):
-            render_word(items, lock['theme'], path, teacher, spaces=spaces, emitted=emitted,
-                        kind=configuration.get('kind','刷题包'), number=number,
+            render_word(items, topic, path, teacher, spaces=spaces, emitted=emitted,
+                        kind=kind, number=number,
                         today=today, warnings=naming)
 
-        configuration = dict(template='practice', spaces=spaces, number=number,
-                             kind=configuration.get('kind','刷题包'))
+        configuration = dict(template='practice', spaces=spaces, number=number, kind=kind)
         finalize = None
 
-    report = render_locked(path, snapshot, output, soffice, EXAM_EDITIONS, render,
-                           rendering=configuration, finalize=finalize, naming=naming)
+    directory = header_directory(kind, number, topic, today=today)
+    if not new_draft and output is None:
+        output = reprint_output(path, lock['student'], directory)
+    report = render_locked(path, snapshot, output, soffice, EXAM_EDITIONS, render, directory=directory,
+                           rendering=configuration, finalize=finalize, naming=naming, input_spec=input_spec)
     report.update(student=lock['student'], number=number, pack_number=lock['pack_number'], theme=lock['theme'],
                   ids=[item['question_id'] for item in lock['ordered_items']])
     omitted = lock['resolved_spec'].get('scope_basis', {}).get('not_taught')
@@ -925,20 +939,33 @@ def render_exam_lock(path, output, soffice, *, today=None):
         report.update(template=template, points=configuration['points'],
                       answer_space_cm=configuration['spaces'][10:],
                       structure=structure_report)
+        if lock['student'] is not None:
+            spec = lock['resolved_spec']
+            report.update(allowed_topics=spec.get('allowed_topics'), scope_mode=spec.get('scope_mode'),
+                          scope_source=spec.get('scope_basis', {}).get('source'), family_policy=spec.get('family_policy'))
     else:
         report.update(template='practice', answer_space_cm=configuration['spaces'])
     return report
 
 
-def build_gd_mock(spec, output, soffice, *, today=None):
-    paper = load_spec(spec)
+def build_gd_mock(spec, output, soffice, *, today=None, student=None, pack_number=None, scope=None):
+    paper = load_spec(spec, student=student, pack_number=pack_number, scope=scope)
+    student = paper.get('student')
+    pack_number = paper.get('pack_number', '')
+    if student is not None:
+        safe_name(student, '学生')
+        safe_name(pack_number, '包号')
+    elif output is not None:
+        # An archive folder alone cannot bind a new paper to a student.
+        check_delivery_path(output, '通用')
     configuration = dict(template='gd-mock', subtitle=paper['subtitle'], kind=paper['kind'],
-                         number=paper['number'], points=paper['points'], spaces=paper['spaces'],
-                         show_source=paper['show_source'])
+                         number=practice_number(pack_number, paper['number']), points=paper['points'],
+                         spaces=paper['spaces'], show_source=paper['show_source'])
     with TemporaryDirectory(prefix='gd-mock-lock-') as temp:
         path = freeze_draft(paper['ids'], Path(temp) / 'pack', theme=paper['title'],
+                            student=student, pack_number=pack_number, scope=paper.get('scope'),
                             rendering=configuration, family_policy='strict')
-        return render_exam_lock(path, output or spec.resolve().parent, soffice, today=today)
+        return render_exam_lock(path, output, soffice, today=today, new_draft=True, input_spec=spec)
 
 
 def parse_spaces(values, count, label='--answer-space'):
@@ -971,9 +998,10 @@ def main():
     mode.add_argument('--ids', nargs='+', help='按输入顺序冻结并渲染真实题卡 ID')
     mode.add_argument('--gd-mock', type=Path, metavar='SPEC', help='广东模拟卷卷单 JSON，按主库冻结')
     mode.add_argument('--adopt', type=Path, metavar='PATH', help='正式采用已通过审计的工作目录或锁')
-    ap.add_argument('--output-dir', type=Path, help='草稿工作目录')
+    ap.add_argument('--output-dir', type=Path, help='默认按学生和卷次放入交付目录，重导默认在锁旁更新')
     ap.add_argument('--sample', action='store_true', help='从内置高考真题中手选 --ids，生成通用草稿')
-    ap.add_argument('--student')
+    ap.add_argument('--student', action='append')
+    ap.add_argument('--pack-number', action='append', help='个人广东模拟卷的记账包号，卷面编号在卷单中用 number 指定')
     ap.add_argument('--number')
     ap.add_argument('--theme', help='专题，2–12 字，写在卷头副标题')
     ap.add_argument('--kind', help=f'卷种，须在 {layout()["header"]["kinds"]} 内')
@@ -983,17 +1011,26 @@ def main():
     ap.add_argument('--no-record', action='store_true', help='兼容旧命令，渲染始终为只读草稿')
     ap.add_argument('--soffice', type=Path, help='LibreOffice 可执行文件路径')
     args = ap.parse_args()
+    if args.gd_mock is not None:
+        for option, values in (('--student', args.student), ('--pack-number', args.pack_number)):
+            if values and len(set(values)) > 1:
+                ap.error(f'{option} 重复指定且值冲突')
+    if args.student:
+        args.student = args.student[-1]
+    if args.pack_number:
+        args.pack_number = args.pack_number[-1]
     if args.sample and (not args.ids or args.student is not None):
         ap.error('--sample 仅适用于不带 --student 的手选题单 --ids')
-    if args.output_dir and args.output_dir.resolve().is_relative_to(SAMPLE_ROOT):
-        ap.error('请把草稿导出到示例库以外的目录')
     scope = selected_scope(args)
-    history_policy = scope.pop('history_policy', None)
-    if args.ids is None and (scope or args.answer_space
-                             or any(value is not None for value in (args.student, args.number, args.theme, args.kind))):
-        ap.error('学生、卷号、专题、卷种、留白和选题范围参数仅适用于 --ids')
-    if history_policy is not None and args.ids is None and args.spec is None and args.adopt is None:
-        ap.error('--history-policy 仅适用于 --ids、--spec 或 --adopt')
+    history_policy = args.history_policy
+    if args.gd_mock is None and args.pack_number is not None:
+        ap.error('--pack-number 仅适用于 --gd-mock')
+    if args.ids is None and (args.answer_space or any(v is not None for v in (args.number, args.theme, args.kind))):
+        ap.error('卷号、专题、卷种和留白参数仅适用于 --ids，广东卷请在卷单中指定')
+    if args.ids is None and args.gd_mock is None and (args.student is not None or scope.keys() - {'history_policy'}):
+        ap.error('学生和选题范围参数仅适用于 --ids 或 --gd-mock')
+    if history_policy is not None and args.lock is not None:
+        ap.error('--history-policy 仅适用于 --ids、--gd-mock、--spec 或 --adopt')
     if args.adopt is not None and (args.output_dir or args.soffice or args.no_record):
         ap.error('采用只接收工作目录或锁文件及可选的历史策略')
     try:
@@ -1006,7 +1043,8 @@ def main():
         elif args.lock is not None:
             result = render_exam_lock(args.lock, args.output_dir, args.soffice)
         elif args.gd_mock is not None:
-            result = build_gd_mock(args.gd_mock, args.output_dir, args.soffice)
+            result = build_gd_mock(args.gd_mock, args.output_dir, args.soffice,
+                                   student=args.student, pack_number=args.pack_number, scope=scope)
         else:
             if args.theme is None or (args.student is not None and args.number is None):
                 ap.error('--ids 须指定 --theme，带 --student 时还须指定 --number')
@@ -1018,17 +1056,12 @@ def main():
             number = f'{int(args.number):02}' if args.number is not None else ''
             if number == '00':
                 raise ValueError('卷号须为 1 至 999')
-            out = args.output_dir
-            if out is None:
-                out = draft_output(student, number, kind)
-            if history_policy is not None:
-                scope['history_policy'] = history_policy
             spaces = parse_spaces(args.answer_space, len(args.ids))
             with TemporaryDirectory(prefix='exam-lock-') as temp:
                 path = freeze_draft(args.ids, Path(temp) / 'pack', spaces=spaces, kind=kind,
                                     root=SAMPLE_ROOT if args.sample else None,
                                     theme=theme, student=student, pack_number=number, scope=scope)
-                result = render_exam_lock(path, out, args.soffice)
+                result = render_exam_lock(path, args.output_dir, args.soffice, new_draft=True)
         print(json_line(result))
     except PackError as exc:
         ap.exit(1, json_line(exc.details) + '\n')

@@ -196,7 +196,9 @@ def extract_pdf_lines(path):
     with open_pdf_pages(path) as pages:
         for page_no, page in enumerate(pages, 1):
             items = []
-            for line in page.extract_text_lines(strip=False, return_chars=True):
+            # A numerator can be above its question number. Keep inline math in content-stream order.
+            for line in page.extract_text_lines(strip=False, return_chars=True,
+                                                use_text_flow=True, keep_blank_chars=True):
                 runs = _line_runs(line)
                 text = ''.join(r['value'] for r in runs).strip()
                 bbox = (float(line['x0']), float(line['top']), float(line['x1']), float(line['bottom']))

@@ -17,14 +17,15 @@ from docx.oxml.ns import qn
 from docx.shared import Pt
 from pdf_io import pdf_page_texts_and_images
 
-from build_exam import (configure, fit_inline_images, freeze_draft, render_locked, safe_name,
+from build_exam import (configure, fit_inline_images, freeze_draft, paper_date, render_locked, reprint_output, safe_name,
                         scope_arguments, selected_scope, write_answer, write_question, write_runs)
 from card_store import CARD_ID
-from ingest_docx import all_runs, card_blocks
+from card_content import all_runs, card_blocks
 from init_db import json_line
-from layout import check_answer_space, check_header, layout
+from layout import check_answer_space, check_header, header_directory, layout
 from omml import omml
 from pack_lock import PackError, validated_snapshot
+from pack_publish import locked_source
 
 PLAN = '本节总作战图'
 FOUNDATION = '基础知识与核心模型要点'
@@ -290,7 +291,9 @@ def lesson_ids(spec):
         item['id'] for item in spec['homework']]
 
 
-def render_lesson_lock(path, output, soffice, spec=None, *, today=None):
+@locked_source
+def render_lesson_lock(path, output, soffice, spec=None, *, today=None, new_draft=False, input_spec=None):
+    today = paper_date(path, today)
     snapshot = validated_snapshot(path)
     lock, items = snapshot
     if spec is None:
@@ -314,8 +317,11 @@ def render_lesson_lock(path, output, soffice, spec=None, *, today=None):
         render_lesson(spec, items, path, teacher=teacher, emitted=emitted, number=number,
                       today=today, warnings=naming)
 
-    report = render_locked(path, snapshot, output, soffice, LESSON_EDITIONS, render,
-                           rendering=dict(template='lesson', spec=spec), naming=naming)
+    directory = header_directory(spec.get('kind', '教案'), number, spec['title'], today=today)
+    if not new_draft and output is None:
+        output = reprint_output(path, lock['student'], directory)
+    report = render_locked(path, snapshot, output, soffice, LESSON_EDITIONS, render, directory=directory,
+                           rendering=dict(template='lesson', spec=spec), naming=naming, input_spec=input_spec)
     report['duration_minutes'] = spec['duration_minutes']
     return report
 
@@ -331,14 +337,14 @@ def build_lesson(path, output, soffice, student=None, no_record=False, *, number
     with TemporaryDirectory(prefix='lesson-lock-') as temp:
         lock = freeze_draft(ids, Path(temp) / 'pack', theme=spec['title'], student=student,
                             pack_number=number or '', scope=scope, rendering=dict(template='lesson', spec=spec))
-        return render_lesson_lock(lock, output or path.resolve().parent, soffice, today=today)
+        return render_lesson_lock(lock, output, soffice, today=today, new_draft=True, input_spec=path)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--spec', type=Path, help='教案卷单 JSON')
     parser.add_argument('--lock', type=Path, help='从固定素材和题序重渲染教案')
-    parser.add_argument('--output-dir', type=Path, help='输出目录，默认与锁或卷单同目录')
+    parser.add_argument('--output-dir', type=Path, help='默认按学生和卷次放入交付目录，重导默认在锁旁更新')
     parser.add_argument('--student', help='按学生的范围和历史冻结草稿')
     parser.add_argument('--number', help='包号，默认按教案标题与题序生成')
     scope_arguments(parser)
@@ -353,7 +359,7 @@ def main():
     try:
         if args.lock:
             spec = load_spec(args.spec) if args.spec else None
-            result = render_lesson_lock(args.lock, args.output_dir, args.soffice, spec)
+            result = render_lesson_lock(args.lock, args.output_dir, args.soffice, spec, input_spec=args.spec)
         else:
             result = build_lesson(args.spec, args.output_dir, args.soffice, args.student, args.no_record,
                                   number=args.number, scope=scope)

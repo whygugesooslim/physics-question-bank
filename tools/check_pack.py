@@ -11,12 +11,16 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from card_store import CARD_ID
+from gd_mock import check_slot as check_gd_slot
 import history_migration
-from init_db import bank_root, connect, used_questions
+from init_db import connect, used_questions
 from layout import LayoutError, practice_number, resolve_spaces
-from pack_lock import PackError, canonical_json, digest, lock_digest, publish_directory, publish_lock, read_json, validated_snapshot
+from pack_lock import (PackError, canonical_json, check_delivery_path, digest, lock_digest,
+                       publish_directory, publish_lock, read_json, validated_snapshot)
+from pack_publish import pack_guard
 from profile_rules import VERSIONS, ProfileError, get_active_rubric_version, get_whole_profiles, validate_whole_profile
 import query_bank
+from question_qa import pack_summary
 from student_events import StudentError
 from student_performance import progress_scope, resolve_existing_student
 
@@ -66,6 +70,14 @@ def current_pack_topics(conn, spec):
     if spec.get('scope_basis', {}).get('source') == 'student_progress':
         return [topic for topic in allowed if topic in progress['allowed_topics']]
     return _explicit_topics(progress, allowed)
+
+
+def current_teaching_plan(group, allowed):
+    """Keep the group's frozen stage, bounded by the current pack scope."""
+    plan = group.get('filters', {}).get('teaching_plan')
+    if plan is None:
+        return None
+    return dict(plan, allowed_topics=[code for code in plan['allowed_topics'] if code in allowed])
 
 
 def resolve_pack_scope(conn, student, raw, *, rubric_version):
@@ -251,6 +263,11 @@ def _candidates(conn, groups, version, used):
         eligible = len(result['items'])
         reports[name] = dict(eligible=eligible, known_used=eligible - len(candidates[name]),
                              scope_summary=result.get('scope_summary') or {})
+        if qa := result.get('question_qa'):
+            reports[name].update(qa_excluded=qa['excluded'], qa_examples=qa['examples'])
+        if 'teaching' in result:
+            # These counts precede history and family allocation. Don't suggest unfiltered IDs.
+            reports[name]['teaching'] = {k: v for k, v in result['teaching'].items() if k != 'review_examples'}
     return candidates, reports
 
 
@@ -273,6 +290,7 @@ def _shortage(spec, coverage, history_families, assigned, candidates, reports):
             unfilled.append(dict(group=name, missing=count - len(assigned[name])))
         for code, key, summary in (
             ('KNOWN_USED_ID', 'known_used', reports[name]),
+            ('QUESTION_QA', 'qa_excluded', reports[name]),
             ('OUT_OF_SCOPE', 'out_of_scope', reports[name]['scope_summary']),
             ('SCOPE_UNVERIFIED', 'unverified', reports[name]['scope_summary']),
         ):
@@ -297,7 +315,7 @@ def _shortage(spec, coverage, history_families, assigned, candidates, reports):
                      history_coverage=coverage)
 
 
-def _publish(conn, out, spec, version, selected, coverage, history_families, opened=False):
+def _publish(conn, out, spec, version, selected, coverage, history_families, opened=False, *, today=None):
     rendering = spec.get('rendering', {})
     if rendering.get('template') == 'gd-mock' and rendering.get('show_source'):
         # Keep the selected attribution in the hashed spec, including after a swap.
@@ -320,22 +338,26 @@ def _publish(conn, out, spec, version, selected, coverage, history_families, ope
             SELECT id,topic_code,curriculum_topic FROM concepts WHERE id IN (SELECT value FROM json_each(?))
         ''', (canonical_json(concept_ids),))}
     snapshots = []
+    teaching_groups = {g['id']: g['filters'] for g in spec['groups'] if 'teaching_plan' in g['filters']}
     for group, row in selected:
         basis = []
         for item in row['concepts']:
             if item['dimension'] == 'concept':
                 topic, curriculum = topics[item['id']]
                 basis.append(dict(concept_id=item['id'], topic_code=topic, curriculum_topic=curriculum))
+        limits = teaching_groups.get(group, spec)
         scope = dict(topic_code=row['topic_code'], scope_status=row['scope_status'],
                      required_topics=sorted(set(row['required_topics'])), concept_topics=basis,
-                     allowed_topics=spec['allowed_topics'], scope_mode=spec['scope_mode'])
+                     allowed_topics=limits['allowed_topics'], scope_mode=limits['scope_mode'])
         snapshots.append((group, row, scope))
+    from card_store import ROOT as card_root
+    from init_db import bank_root
     return publish_lock(out, spec, version, snapshots, coverage,
                         family_reuse((row for _, row in selected), history_families, opened),
-                        root=bank_root(conn))
+                        db=conn, root=bank_root(conn, flat_root=card_root), today=today)
 
 
-def build_pack(conn, raw_spec, out):
+def build_pack(conn, raw_spec, out, *, today=None):
     """Allocate a new lock under the active version in the caller's read transaction."""
     version = get_active_rubric_version(conn)
     spec = resolve_pack_spec(conn, raw_spec, rubric_version=version)
@@ -347,7 +369,7 @@ def build_pack(conn, raw_spec, out):
         raise _shortage(spec, coverage, family_history, assigned, candidates, reports)
     rows = {row['id']: row for group_rows in candidates.values() for row in group_rows}
     selected = [(name, rows[ident]) for name, ids in assigned.items() for ident in ids]
-    return _publish(conn, out, spec, version, selected, coverage, family_history, opened)
+    return _publish(conn, out, spec, version, selected, coverage, family_history, opened, today=today)
 
 
 def _check_positions(conn, spec, version, positions, used, historical_families, *, error_code='SWAP_INVALID'):
@@ -359,15 +381,26 @@ def _check_positions(conn, spec, version, positions, used, historical_families, 
     for group in spec['groups']:
         name = group['id']
         query = _query(group, version) | {'allowed_topics': allowed}
+        plan = current_teaching_plan(group, allowed)
+        if plan is not None:
+            query.update(teaching_plan=plan, allowed_topics=plan['allowed_topics'])
         ids = [ident for _, ident in by_group[name]]
         checked = query_bank.check_selected_questions(conn, query, ids)
         rows.update(((name, row['id']), row) for row in checked['items'])
+        issues = {v['question_id']: v for v in checked.get('question_qa', {}).get('examples', ())}
         if not checked['missing']:
             continue
         profiles = get_whole_profiles(conn, checked['missing'], rubric_version=version, include_unrated=True)
         scope_query = dict(rubric_version=version, allowed_topics=allowed, scope_mode=spec['scope_mode'],
                            seed=spec['seed'], sort='relevance', controlled_term_ids=[])
+        if plan is not None:
+            from teaching_scope import explain_questions
+
+            details = explain_questions(conn, plan, checked['missing'])
         for ident in checked['missing']:
+            if ident in issues:
+                rejected[name, ident] = issues[ident]
+                continue
             status = conn.execute('SELECT status FROM questions WHERE id=?', (ident,)).fetchone()
             if status is None or status[0] != 'ready':
                 rejected[name, ident] = dict(code='QUESTION_NOT_READY')
@@ -377,18 +410,24 @@ def _check_positions(conn, spec, version, positions, used, historical_families, 
             except ProfileError as exc:
                 rejected[name, ident] = dict(code=exc.code, message=str(exc))
                 continue
-            scope = query_bank.select_candidates(conn, scope_query | {'id': [ident]}, paginate=False,
-                                                 choose_family_representative=False)
-            reason = scope['scope_summary'] or {}
+            if plan is not None:
+                detail = details[ident]
+                reason = dict(out_of_scope=detail['bucket'] == 1, unverified=detail['bucket'] == 2)
+            else:
+                scope = query_bank.select_candidates(conn, scope_query | {'id': [ident]}, paginate=False,
+                                                     choose_family_representative=False)
+                reason = scope['scope_summary'] or {}
             if reason.get('out_of_scope'):
-                rejected[name, ident] = dict(code='OUT_OF_SCOPE', allowed_topics=allowed)
+                rejected[name, ident] = dict(code='OUT_OF_SCOPE', allowed_topics=query['allowed_topics'])
             elif reason.get('unverified'):
                 rejected[name, ident] = dict(code='SCOPE_UNVERIFIED')
             else:
                 filters = {key: value for key, value in group['filters'].items()
-                           if key not in ('allowed_topics', 'scope_mode', 'sort', 'seed')
+                           if key not in ('allowed_topics', 'scope_mode', 'sort', 'seed', 'teaching_plan')
                            and (key != 'controlled_term_ids' or value)}
                 rejected[name, ident] = dict(code='GROUP_FILTER_MISMATCH', filters=filters)
+            if plan is not None and detail['bucket']:
+                rejected[name, ident]['reason'] = detail['reason']
     found_ids, found_families, errors = {}, {}, []
     for position, (name, ident) in enumerate(positions, 1):
         row = rows.get((name, ident))
@@ -480,7 +519,7 @@ def import_legacy(path, version, out):
         lock.update(schema_version=1, pack_id=str(uuid4()), rubric_version=version, resolved_spec=spec,
                     spec_hash=digest(spec), ordered_items=[], history_coverage=coverage,
                     applied_relaxations=[])
-        out = out.resolve()
+        out = check_delivery_path(out, student, spec=spec)
         if out.exists() and (not out.is_dir() or any(out.iterdir())):
             raise PackError('OUTPUT_EXISTS', '旧锁转换须指定独立输出目录')
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -519,14 +558,28 @@ def import_legacy(path, version, out):
                     raise ValueError(f'存档题卡身份、答案或解析不完整：{card["id"]}')
             publish_directory(stage, out)
     except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
-        if isinstance(exc, PackError) and exc.details['code'] == 'OUTPUT_EXISTS':
+        if isinstance(exc, PackError) and exc.details['code'] in ('OUTPUT_EXISTS', 'DELIVERY_PATH_INVALID'):
             raise
         raise PackError('LEGACY_LOCK_INCOMPLETE', f'旧清单缺少可验证的原版证据：{exc}') from exc
     return lock
 
 
+def _swap_template(lock):
+    spec = lock['resolved_spec']
+    if spec.get('sample'):
+        raise PackError('SAMPLE_READ_ONLY', '示例卷换题请用 build_exam.py --sample --ids 重新选题')
+    if 'legacy_provenance' in spec:
+        raise PackError('LEGACY_LOCK_READ_ONLY', '旧档导入锁仅可重印。请用 build_exam.py --lock 重印，换题请另建卷单。')
+    template = spec.get('rendering', {}).get('template')
+    if template == 'lesson':
+        raise PackError('LESSON_SPEC_REQUIRED', '教案换题须同步修订卷单中的题目 ID 和对应教学提示，'
+                        '再用 build_lesson.py --spec <修订卷单> --output-dir <新目录> 重新生成。')
+    return template
+
+
 def swap_pack(conn, lock, swaps, out):
     """Recheck every position at the active version, then publish a new lock."""
+    template = _swap_template(lock)
     student = resolve_existing_student(conn, lock['student']) if lock['student'] is not None else None
     spec = lock['resolved_spec'] | {'student': student}
     has_packs = conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='packs'").fetchone()
@@ -550,6 +603,16 @@ def swap_pack(conn, lock, swaps, out):
     version = get_active_rubric_version(conn)
     coverage, used, family_history = _history(conn, spec)
     selected = _check_positions(conn, spec, version, positions, used, family_history)
+    if template == 'gd-mock':
+        errors = []
+        for position, (group, row) in enumerate(selected, 1):
+            try:
+                check_gd_slot(position, row['id'], row['question_type'], has_solution=row['solution_source'] != 'missing')
+            except ValueError as exc:
+                errors.append(dict(position=position, group=group, question_id=row['id'],
+                                   code='GD_MOCK_SLOT_INVALID', message=str(exc)))
+        if errors:
+            raise PackError('SWAP_INVALID', errors[0]['message'], rubric_version=version, invalid_positions=errors)
     return _publish(conn, out, spec, version, selected, coverage, family_history)
 
 
@@ -588,7 +651,10 @@ def main(argv=None):
         parser.error('选题、换题或转换须指定 --out，检查既有锁只需 --lock')
     try:
         if args.lock:
-            lock, _ = validated_snapshot(args.lock)
+            with pack_guard(args.lock.resolve().parent):
+                lock, _ = validated_snapshot(args.lock)
+            if args.swap:
+                _swap_template(lock)  # Give offline archives the same guidance before opening a bank.
         if args.import_legacy:
             lock = import_legacy(args.import_legacy, args.rubric_version, args.out)
         if args.spec or args.swap:
@@ -604,8 +670,8 @@ def main(argv=None):
                     lock = swap_pack(conn, lock, _read_swaps(args.swap), args.out)
         result = {key: lock[key] for key in ('pack_id', 'lock_hash', 'rubric_version', 'family_reuse',
                                              'history_coverage', 'applied_relaxations')}
-        result.update(code='OK', lock=str((args.out / 'pack_lock.json') if args.out else args.lock),
-                      question_count=len(lock['ordered_items']))
+        result.update(code='OK', lock=str((args.out / 'pack_lock.json' if args.out else args.lock).resolve()),
+                      question_count=len(lock['ordered_items']), question_qa=pack_summary(lock))
         if lock['student'] is not None and (lock['history_coverage']['status'] != 'complete'
                                             or lock['history_coverage']['policy'] == 'known-only'):
             result['history_note'] = '仅排除已知历史'

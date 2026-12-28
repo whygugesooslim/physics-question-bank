@@ -7,10 +7,7 @@ from init_db import ROOT, connect, json_line
 from profile_rules import get_active_rubric_version
 from query_bank import check_selected_questions, resolve_query_spec
 
-INDEX_PATH = ROOT/'config/gd_originals.json'
-if not INDEX_PATH.exists():
-    INDEX_PATH = ROOT/'config/gd_originals.example.json'
-INDEX = json.loads(INDEX_PATH.read_text(encoding='utf-8'))
+INDEX = json.loads((ROOT/'config/gd_originals.json').read_text(encoding='utf-8'))
 PAPERS = {int(year): paper for year, paper in INDEX['papers'].items()}
 
 

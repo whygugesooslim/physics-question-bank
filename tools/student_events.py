@@ -1,15 +1,16 @@
 """Validate and apply student facts in the caller's transaction."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from difflib import get_close_matches
 import json
 from math import isfinite
 import re
 from uuid import uuid4
 
 from init_db import ROOT, config, ensure_student_schema, json_line
+from paper_identity import adopted_questions, has_table as _has_table, question_position
 from profile_rules import DIMENSIONS, V2, level_v2
 from query_bank import QUESTION_TYPES
+from student_identity import StudentError, known_student, resolve_student
 
 
 RESULT_FIELDS = ('student', 'paper_number', 'question_id', 'score', 'max_score',
@@ -25,13 +26,6 @@ ERROR_TYPES = json.loads((ROOT / 'config/error_types.json').read_text(encoding='
 TOPICS = {item['code']: item['name'] for item in config()['topics']}
 TOPIC_CODES = {name: code for code, name in TOPICS.items()}
 PHOTO_LOCATOR = re.compile(r'图\s*([0-9]+)(?![0-9])[^0-9\n]*?([0-9]+|[一二三四五六七八九十百零〇两]+)\s*题')
-
-
-class StudentError(ValueError):
-    def __init__(self, code, message, **details):
-        super().__init__(message)
-        self.code = code
-        self.details = dict(code=code, message=message, **details)
 
 
 def _text(value, field, *, preserve=False):
@@ -62,10 +56,6 @@ def _time(value, field):
         raise StudentError('INVALID_PAYLOAD', f'{field} 须为 ISO 日期或日期时间', field=field) from exc
 
 
-def _has_table(db, name):
-    return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone() is not None
-
-
 @contextmanager
 def _write(db):
     # Acquire the write lock before reading facts. Keep commit ownership with the caller.
@@ -86,41 +76,17 @@ def _write(db):
         db.execute('RELEASE student_write')
 
 
-def resolve_student(db, student):
-    """Resolve only an exact canonical name or a registered alias, without writes."""
-    if not isinstance(student, str) or not student.strip():
-        raise StudentError('STUDENT_UNRESOLVED', '须提供规范姓名或登记别名', candidates=[])
-    student = student.strip()
-    has_students = _has_table(db, 'students')
-    has_aliases = _has_table(db, 'student_aliases')
-    if has_students:
-        if db.execute('SELECT 1 FROM students WHERE student=?', (student,)).fetchone():
-            return student
-    if has_aliases:
-        alias = db.execute('SELECT student FROM student_aliases WHERE alias=?', (student,)).fetchone()
-        if alias:
-            return alias[0]
-    names = set()
-    if has_students:
-        names.update(row[0] for row in db.execute('SELECT student FROM students'))
-    if has_aliases:
-        names.update(row[0] for row in db.execute('SELECT alias FROM student_aliases'))
-    candidates = get_close_matches(student, sorted(names), n=5)
-    raise StudentError('STUDENT_UNRESOLVED', '未找到规范姓名或登记别名',
-                       student=student, candidates=candidates)
-
-
-def set_alias(db, *, student, alias):
+def set_alias(db, *, student, alias, before_write=None):
     with _write(db):
         student = resolve_student(db, student)
         alias = _text(alias, 'alias')
-        canonical = db.execute('SELECT student FROM students WHERE student=?', (alias,)).fetchone()
-        existing = db.execute('SELECT student FROM student_aliases WHERE alias=?', (alias,)).fetchone()
-        for row in (canonical, existing):
-            if row and row[0] != student:
-                raise StudentError('ALIAS_CONFLICT', '别名已由另一学生使用', alias=alias, student=row[0])
-        if canonical or existing:
+        owner = known_student(db, alias)
+        if owner is not None and owner != student:
+            raise StudentError('ALIAS_CONFLICT', '别名已由另一学生或旧记录使用，请核实归属', alias=alias, student=owner)
+        if owner is not None:
             return dict(status='already_set', student=student, alias=alias)
+        if before_write:
+            before_write()
         db.execute('INSERT INTO student_aliases(alias,student) VALUES (?,?)', (alias, student))
     return dict(status='created', student=student, alias=alias)
 
@@ -156,7 +122,7 @@ def _insert_event(db, *, event_id, student, occurred_at, kind, source, raw_text,
 
 
 def add_note(db, *, student, text, event_id=None, occurred_at=None, kind='note',
-             corrects_event_id=None, source='teacher'):
+             corrects_event_id=None, source='teacher', before_write=None):
     text = _text(text, 'text', preserve=True)
     source = _text(source, 'source')
     event_id = uuid4().hex if event_id is None else _text(event_id, 'event_id')
@@ -182,6 +148,8 @@ def add_note(db, *, student, text, event_id=None, occurred_at=None, kind='note',
             if not target or target['student'] != student or target['applied_at'] is None:
                 raise StudentError('CORRECTION_CONFLICT', '被更正事件须已入账且属于同一学生',
                                    event_id=corrects_event_id)
+        if before_write:
+            before_write()
         now = _now()
         _insert_event(db, event_id=event_id, occurred_at=occurred_at or now, created_at=now, **fields)
     return dict(status='recorded', event_id=event_id, student=student)
@@ -246,37 +214,39 @@ def _topic(value):
     return code
 
 
-def _adopted_pack(db, student, number):
-    if _has_table(db, 'packs'):
-        return db.execute('SELECT lock_json FROM packs WHERE student=? AND pack_number=?',
-                          (student, number)).fetchone()
-    return None
-
-
-def _result_key(db, student, row, *, require_pack_ordinal=False):
+def _result_key(db, student, row, *, event=None, legacy_correction=False):
     location = {}
-    if 'pack_number' in row or 'ordinal' in row:
-        number = _text(row.get('pack_number'), 'pack_number')
+    explicit = 'pack_number' in row or 'ordinal' in row
+    field = 'pack_number' if explicit else 'paper_number'
+    number = _text(row.get(field), field)
+    # Replaying a stored event or correcting an exact pre-event snapshot must keep its old key.
+    historical = event is not None and (event['applied_at'] is not None or legacy_correction)
+    try:
+        questions = adopted_questions(db, student, number) if explicit or not historical else None
+    except ValueError as exc:
+        raise StudentError('INVALID_ORDINAL', str(exc), pack_number=number) from exc
+    if explicit:
         ordinal = row.get('ordinal')
         if type(ordinal) is not int or ordinal < 1:
             raise StudentError('INVALID_ORDINAL', '题序须为正整数', ordinal=ordinal)
-        pack = _adopted_pack(db, student, number)
-        if pack is None:
+        if questions is None:
             raise StudentError('PACK_NOT_ADOPTED', '该学生未采用此包号', student=student, pack_number=number)
-        lock = json.loads(pack[0])
-        matches = [item for item in lock['ordered_items'] if item['position'] == ordinal and item['part_id'] == '']
-        if len(matches) != 1:
+        if ordinal > len(questions):
             raise StudentError('INVALID_ORDINAL', '已采用包无此整题题序', pack_number=number, ordinal=ordinal)
-        question = matches[0]['question_id']
+        question = questions[ordinal - 1]
         for key, expected in (('paper_number', number), ('question_id', question)):
             if key in row and row[key] != expected:
                 raise StudentError('INVALID_PAYLOAD', f'{key} 与已采用包题位冲突', field=key)
         location = dict(pack_number=number, ordinal=ordinal)
     else:
-        number = _text(row.get('paper_number'), 'paper_number')
         question = _text(row.get('question_id'), 'question_id')
-        if require_pack_ordinal and _adopted_pack(db, student, number):
+        if questions is not None and event is not None:
             raise StudentError('INVALID_ORDINAL', '已采用包须提供 pack_number 与 ordinal', pack_number=number)
+        if questions is not None:
+            try:
+                location = dict(pack_number=number, ordinal=question_position(questions, number, question))
+            except ValueError as exc:
+                raise StudentError('INVALID_ORDINAL', str(exc), pack_number=number, question_id=question) from exc
     if not db.execute('SELECT 1 FROM questions WHERE id=?', (question,)).fetchone():
         raise StudentError('INVALID_PAYLOAD', '未知题目 ID', question_id=question)
     return dict(paper_number=number, question_id=question, **location)
@@ -303,8 +273,7 @@ def _normalize_result(db, row, event, *, correction):
     row = _object(row, RESULT_VALUES + extra + (('expected',) if correction else ()))
     expected = _expected(row, RESULT_SNAPSHOT) if correction else None
     legacy_correction = correction and expected['event_id'] is None
-    fact = _result_key(db, event['student'], row,
-                       require_pack_ordinal=not legacy_correction and event['applied_at'] is None)
+    fact = _result_key(db, event['student'], row, event=event, legacy_correction=legacy_correction)
     fact.update(_result_values(row, correction=correction), evidence=_evidence(row, event))
     if 'topic' in row:
         fact['topic'] = _topic(row['topic'])
@@ -524,7 +493,7 @@ def _write_progress(db, student, fact, event):
     return True
 
 
-def apply_event(db, event_id, payload):
+def apply_event(db, event_id, payload, *, before_write=None):
     event_id = _text(event_id, 'event_id')
     with _write(db):
         event = _event(db, event_id)
@@ -547,6 +516,8 @@ def apply_event(db, event_id, payload):
                     response.update(results=0, external_questions=0)
                 return response
             raise StudentError('EVENT_ALREADY_APPLIED', '该事件已入账，改动须另建更正事件', event_id=event_id)
+        if before_write:
+            before_write()
         now = _now()
         student = event['student']
         results = 0
@@ -566,7 +537,7 @@ def apply_event(db, event_id, payload):
     return response
 
 
-def record_rows(db, rows):
+def record_rows(db, rows, *, before_write=None):
     if not rows:
         raise StudentError('INVALID_PAYLOAD', '没有待记录的成绩')
     with _write(db):
@@ -594,6 +565,8 @@ def record_rows(db, rows):
                        if (values := _result_changes(db, key, fact, event)) is not None}
             if not changes:
                 continue
+            if before_write and not events:
+                before_write()
             structured = dict(schema_version=1, student=student, results=[facts[key] for key in changes],
                               progress=[], observations=[])
             _insert_event(db, structured=structured, **event)

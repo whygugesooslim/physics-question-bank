@@ -141,6 +141,28 @@ def main():
                 "SELECT * FROM student_results ORDER BY student,question_id",
             ))
 
+        # Ordinary commands cannot create a bank, or mistake an unrelated file for one.
+        diary = path.parent / 'history_backups'
+        original = path.with_suffix('.saved')
+        path.rename(original)
+        for mode in ('absent', 'empty', 'other'):
+            if mode == 'empty':
+                path.touch()
+            elif mode == 'other':
+                with closing(sqlite3.connect(path)) as wrong:
+                    wrong.execute('CREATE TABLE unrelated(value)')
+            prior = path.read_bytes() if path.exists() else None
+            assert run('profile', 'upsert', '--student', STUDENT).returncode == 2
+            assert (path.read_bytes() if path.exists() else None) == prior and not diary.exists()
+        path.unlink()
+        original.rename(path)
+        # A failed recovery point must prevent even the legacy schema migration.
+        diary.write_bytes(b'blocked')
+        prior = path.read_bytes()
+        assert run('profile', 'upsert', '--student', STUDENT).returncode == 2
+        assert path.read_bytes() == prior
+        diary.unlink()
+
         with closing(sqlite3.connect(path)) as db, db:
             before = state(db)
             assert cli('show', '--student', '仅历史')['history_by_difficulty'] == {'L3': 1, '未评级/缺画像': 1}
@@ -158,22 +180,43 @@ def main():
 
         cli('note', '--student', '仅历史', '--text', '尚未建档', code='STUDENT_UNRESOLVED')
         assert cli('show', '--student', '仅历史')['profile'] is None
+        assert not diary.exists()
+
+        def before_first_write(sql, expected):
+            snapshot, = diary.glob('*.sqlite3')
+            with closing(sqlite3.connect(snapshot.as_uri()+'?mode=ro', uri=True)) as prior:
+                assert prior.execute(sql).fetchone() == (expected,)
+            snapshot.unlink()  # Simulate the next day's first write, including a stale verification stamp.
+
         cli('upsert', '--student', STUDENT, '--grade', '高二', '--level', '中等', '--progress', 'P11',
             '--no-legacy-history')
+        before_first_write('SELECT COUNT(*) FROM students', 0)
         cli('alias', '--student', STUDENT, '--alias', ALIAS)
+        before_first_write('SELECT COUNT(*) FROM student_aliases', 0)
+        assert cli('alias', '--student', STUDENT, '--alias', ALIAS)['status'] == 'already_set'
+        assert not list(diary.glob('*.sqlite3'))
         cli('alias', '--student', ALIAS, '--alias', '仅历史', code='ALIAS_CONFLICT')
+        cli('alias', '--student', ALIAS, '--alias', '仅成绩旧档', code='ALIAS_CONFLICT')
         profile = cli('upsert', '--student', ALIAS, '--target', '80', '--notes', '课后巩固')
         assert (profile['student'], profile['grade'], profile['level'], profile['progress'], profile['target']) == (
             STUDENT, '高二', '中等', 'P11', '80')
+        before_first_write('SELECT target FROM students', '')
+        assert cli('upsert', '--student', ALIAS, '--target', '80') == profile
         assert cli('show', '--student', ALIAS)['progress']['allowed_topics'] == []
         spec = dict(student=ALIAS, pack_number='下一包', theme='虚构训练',
                     groups=[dict(id='group', count=1, filters={'id': [IDS['next-a']]})])
         dump(box / 'spec.json', spec)
         pack('--spec', 'spec.json', '--out', 'missing-scope', code='SCOPE_REQUIRED')
+        assert not list(diary.glob('*.sqlite3'))
         note('taught', 'P1、P2、P5 均已授完。', '--occurred-at', '2025-01-02')
+        before_first_write('SELECT COUNT(*) FROM student_events', 0)
+        assert note('taught', 'P1、P2、P5 均已授完。')['status'] == 'already_recorded'
+        assert not list(diary.glob('*.sqlite3'))
         facts = [dict(topic=topic, status='taught', evidence='P1、P2、P5 均已授完。') for topic in ('P1', 'P2', 'P5')]
         assert ingest('taught', progress=facts)['progress'] == 3
+        before_first_write('SELECT COUNT(*) FROM student_progress', 0)
         assert ingest('taught', student=STUDENT, progress=facts)['status'] == 'already_applied'
+        assert not list(diary.glob('*.sqlite3'))
         assert 'external_questions' not in cli('show', '--student', ALIAS)['recent_events'][0]['payload']
         assert ingest('taught', progress=facts, external_questions=[])['status'] == 'already_applied'
         ingest('taught', progress=[], code='EVENT_ALREADY_APPLIED')
@@ -187,7 +230,11 @@ def main():
                      assistance='independent'),
                 dict(student=ALIAS, paper_number='01', question_id=IDS['ungraded'], status='ungraded')]
         dump(box / 'results.json', rows)
+        before_first_write('SELECT COUNT(*) FROM student_results', 1)
         assert cli('record', '--file', 'results.json')['records'] == 2
+        before_first_write('SELECT COUNT(*) FROM student_results', 1)
+        assert cli('record', '--file', 'results.json')['inserted'] == 0
+        assert not list(diary.glob('*.sqlite3'))
         (box / 'results.jsonl').write_text(json.dumps(dict(rows[0], student='仅成绩')) + '\n', encoding='utf-8')
         assert cli('record', '--file', 'results.jsonl', code='STUDENT_UNRESOLVED')['row'] == 1
         cli('upsert', '--student', '仅成绩', '--no-legacy-history')
@@ -343,12 +390,27 @@ def verify_packs_and_mastery(box, path, cli, pack, ingest, note, record, spec):
                        [(IDS[name], 'fixture-main', 'reviewed') for name in ('wrong', 'correct', 'ungraded')] +
                        [(next_id, 'fixture-main', 'llm'), (IDS['wrong'], 'fixture-shared', 'consensus'),
                         (IDS['partial'], 'fixture-rule', 'rule')])
+    number = swapped['pack_number']
+    cli(*record('correct', 'wrong', paper=number), code='INVALID_ORDINAL')
+    first = dict(student=ALIAS, paper_number=number, question_id=next_id, status='wrong')
+    batch = [first, dict(first, question_id=IDS['correct'])]
+    dump(box / 'outside.json', batch)
+    with (box / 'outside.csv').open('w', encoding='utf-8', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(first))
+        writer.writeheader()
+        writer.writerows(batch)
+    for flag, name in (('--file', 'outside.json'), ('--csv', 'outside.csv')):
+        assert cli('record', flag, name, code='INVALID_ORDINAL')['row'] == 2
+    with closing(sqlite3.connect(path)) as db:
+        assert not db.execute('SELECT 1 FROM student_results WHERE paper_number=?', (number,)).fetchone()
     note('pack-result', '下一包第 1 题独立作答错误。')
     item = dict(pack_number=swapped['pack_number'], ordinal=1, status='wrong', assistance='independent',
                 evidence='第 1 题独立作答错误。')
     ingest('pack-result', results=[item | dict(ordinal=2)], code='INVALID_ORDINAL')
     assert cli('show', '--student', ALIAS)['recent_events'][0]['payload'] is None
     assert ingest('pack-result', results=[item])['results'] == 1
+    assert cli('record', '--student', ALIAS, '--paper', number, '--id', next_id,
+               '--status', 'wrong')['inserted'] == 0
     note('observation', '下一包第 1 题提示后答对。')
     obs = item | dict(status='correct', assistance='assisted', evidence='第 1 题提示后答对。')
     assert ingest('observation', observations=[obs])['observations'] == 1
@@ -394,7 +456,25 @@ def verify_packs_and_mastery(box, path, cli, pack, ingest, note, record, spec):
 
     exported = cli('export', '--student', ALIAS, '--out', 'student.json')
     assert exported['student'] == STUDENT and exported['counts']['packs'] == 1
+    diary = path.parent / 'history_backups'
+    diary.rename(path.parent / 'previous-day')
     assert cli('import', '--file', 'student.json')['status'] == 'unchanged'
+    assert not diary.exists()
+
+    # Older versions could attach a legacy name to another profile. Never guess the owner.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO student_aliases VALUES ('仅历史',?)", (STUDENT,))
+    for command, options in (
+        ('show', ()), ('upsert', ('--grade', '高三')), ('weakness', ()),
+        ('note', ('--text', '有歧义')), ('export', ('--out', 'ambiguous.json')),
+        ('record', ('--paper', '歧义卷', '--id', IDS['history'], '--status', 'wrong')),
+    ):
+        cli(command, '--student', '仅历史', *options, code='STUDENT_AMBIGUOUS')
+    pack('--spec', 'legacy.json', '--out', 'ambiguous', code='STUDENT_AMBIGUOUS')
+    assert not (box / 'ambiguous').exists() and not (box / 'ambiguous.json').exists()
+    assert not diary.exists() and cli('show', '--student', ALIAS)['student'] == STUDENT
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DELETE FROM student_aliases WHERE alias='仅历史'")
 
 
 def verify_photo_notes(box, path, run, cli, pack, ingest):

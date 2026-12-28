@@ -20,6 +20,9 @@ from lxml import etree
 from PIL import Image
 
 from init_db import ROOT, config, json_line, resolve_soffice
+from card_content import (FAMILY_FIGURE, TOKEN, UNVERIFIED_BODY, all_runs, asset_refs, block_text,
+                          card_blocks, figures, has_content, has_figures, has_prompt,
+                          missing_figure_reference, prompt_blocks, rich_text, visible)
 from card_store import provenance
 from formula_media import VECTOR_TYPES, flat_wmf_text, image_size, vector_previews
 
@@ -33,7 +36,6 @@ NS = {
     'o': 'urn:schemas-microsoft-com:office:office',
     'mc': 'http://schemas.openxmlformats.org/markup-compatibility/2006',
 }
-TOKEN = '\ufffc'
 HEADER = re.compile(r'^\s*(\d{1,3})\s*(?:[．、]|\.(?!\d)|[)）])\s*')
 HEADER_05 = re.compile(r'^\s*(?:(\d{1,3})\s*[.．、]\s*|[.．、]\s*)?[★☆\s]*'
                        r'(?=[（(\[［【]\s*(?:20\d{2}|19\d{2}|网络版))')
@@ -69,8 +71,10 @@ FAMILY_GENERIC = re.compile(r'(?:如图(?:[甲乙丙丁\d]+)?(?:所示)?|读图(
                             r'(?:不?正确|错误|不?合理|不?符合题意)(?:的(?:一项)?(?:是|为)?)?|'
                             r'(?:请|试)?(?:求解|计算|作答|回答下列问题)|'
                             r'请选择(?:正确|错误)(?:答案|选项)|(?:单项|多项)?选择题|题干(?:缺失|待补))')
-FAMILY_FIGURE = re.compile(r'如图|读图|(?:见|参见)(?:下图|附图|题图|图)|下图|图[甲乙丙丁\d]*所示')
-UNVERIFIED_BODY = {'未适配图形或外链图', 'PDF 公式与图表转写待核'}
+PILOT_BADGES = {
+    '专题七  动量守恒定律.docx': {'image12.jpeg':2,'image25.jpeg':5,'image5.jpeg':4,'image8.jpeg':3},
+    '专题八 机械振动与机械波.docx': {'image16.jpeg':1,'image2.jpeg':2,'image4.jpeg':3},
+}
 IMAGE_TYPES = {'.png','.jpg','.jpeg','.gif','.bmp','.tif','.tiff'}
 
 
@@ -86,11 +90,6 @@ def digest(raw):
     return sha256(raw).hexdigest()
 
 
-def rich_text(runs, *, projected=False):
-    return ''.join(run['value'] if run['kind']=='text' else
-                   TOKEN if projected else run.get('text','') for run in runs)
-
-
 def slice_runs(runs, start, stop=None):
     result = []
     at = 0
@@ -101,10 +100,6 @@ def slice_runs(runs, start, stop=None):
             result.append(dict(run,value=run['value'][left:right]) if run['kind']=='text' else run)
         at += length
     return result
-
-
-def visible(runs):
-    return bool(rich_text(runs, projected=True).strip())
 
 
 class Source:
@@ -316,23 +311,6 @@ class Source:
 
 def paragraph(runs):
     return dict(kind='paragraph',runs=runs)
-
-
-def block_text(block):
-    if block['kind']=='paragraph':
-        return rich_text(block['runs'])
-    return '\n'.join(' | '.join(' '.join(map(rich_text,cell)) for cell in row) for row in block['rows'])
-
-
-def all_runs(blocks):
-    for block in blocks:
-        if block['kind']=='paragraph':
-            yield from block['runs']
-        else:
-            for row in block['rows']:
-                for cell in row:
-                    for runs in cell:
-                        yield from runs
 
 
 def split_blocks(blocks, pattern, first_only=False):
@@ -722,12 +700,14 @@ def make_card(item, pool, source_file, topic):
         part['depends_on'] = sorted({n for n in DEPENDENCY.findall(text) if int(n)<int(part['part_id'])},key=int)
         points = re.search(r'[（(](\d{1,2})\s*分[）)]',text)
         part['max_points'] = int(points[1]) if points else None
-    if not stem and not parts:
-        issues.append('题干为空')
-    if not item['answer']:
+    if not has_prompt(stem, parts, options):
+        issues.append('题干、小问或选项为空或含占位内容')
+    if not has_content(item['answer']):
         issues.append('原标准答案缺失')
     if not item['solution']:
         issues.append('解析缺失')
+    elif solution and not has_content(solution):
+        issues.append('解析为占位内容')
     if item.get('paired_source') and parts and item['answer'] and not item['solution']:
         printed = {n for n in re.findall(r'(?<!\.)[（(](\d{1,2})[）)]', answer)}
         if printed and not {p['part_id'] for p in parts}.issubset(printed):
@@ -799,19 +779,11 @@ def book_header(runs):
                 year=year, region=region, multi=multi, offset=offset, star=star_match[0] if star_match else None)
 
 
-def source_rules(filename):
-    """Optional local corrections for a known edition, keyed by its exact filename."""
-    path = ROOT / 'config/docx_local.json'
-    if not path.is_file():
-        return {}
-    return json.loads(path.read_text(encoding='utf-8')).get(Path(filename).name, {})
-
-
 def body_packets(path, convert_vectors=True, *, soffice=None):
     """Read the original order and rank, leaving formula fidelity to the media adapter."""
     packets=[]
     with ZipFile(path) as z:
-        reader=Source(z,source_rules(path).get('badges', {}),convert_vectors,soffice)
+        reader=Source(z,PILOT_BADGES.get(path.name,{}),convert_vectors,soffice)
         for position,node in enumerate(xml(z.read('word/document.xml')).find('w:body',NS),1):
             reader.badge_star=None
             reader.issues.clear()
@@ -841,7 +813,6 @@ def parse_packets(packets, pool, topic, source_file, per_number, *, supplement=N
     bucket='question'
     saw_section=False
     in_appendix=False
-    correction = source_rules(source_file).get('delayed_solution')
     stats=dict(file=source_file, recognized=0, noise_blocks=0, unassigned_content_blocks=0,
                unmapped_topic_questions=[], appendix_blocks=0, paired_answers=0)
 
@@ -923,11 +894,12 @@ def parse_packets(packets, pool, topic, source_file, per_number, *, supplement=N
         if current is None:
             stats['unassigned_content_blocks']+=bool(plain)
             continue
-        if (correction and pool == correction['pool'] and raw_items and correction['prefix']
-                and plain.startswith(correction['prefix'])):
+        # The early electrostatics book prints Fujian Q10's explanation after Hainan Q12.
+        if (pool=='05' and Path(source_file).name=='十年高考分类-专题9-静电场.docx'
+                and plain.startswith('解析 电场线越密') and raw_items):
             previous=raw_items[-1]
-            if ([previous['year'], previous['region'], previous['source_no']] == correction['previous']
-                    and [current['year'], current['region'], current['source_no']] == correction['current']
+            if ((previous['year'],previous['region'],previous['source_no'])==(2023,'福建','10')
+                    and (current['year'],current['region'],current['source_no'])==(2023,'海南','12')
                     and not previous['solution'] and current['solution']):
                 previous['issues'].extend(packet['issues'])
                 inline_markup(previous,'answer',runs)
@@ -971,9 +943,10 @@ def parse_source(task, *, soffice=None):
 
 
 def write_card(card, assets, root):
+    """Return True only when this call installed the card directory."""
     folder = root/card['id']
     if folder.is_dir():
-        return
+        return False
     root.mkdir(parents=True,exist_ok=True)
     stage = Path(tempfile.mkdtemp(dir=root,prefix='.card-'))
     try:
@@ -983,47 +956,13 @@ def write_card(card, assets, root):
         for name in names:
             (stage/'assets'/name).write_bytes(assets[name])
         (stage/'card.json').write_text(json_line(card)+'\n',encoding='utf-8')
+        if folder.is_dir():
+            return False
         stage.rename(folder)
+        return True
     finally:
         if stage.exists():
             shutil.rmtree(stage)
-
-
-def prompt_blocks(card):
-    """Student-visible blocks in the same order as write_question, including sub-options."""
-    for section in (card, *card['parts']):
-        yield from (section['stem'] if section is card else section['blocks'])
-        for option in section.get('options', ()):
-            yield from option['blocks']
-
-
-def figures(blocks):
-    # OLE formula previews can be replaced by native Word equations during rendering.
-    return (run for run in all_runs(blocks)
-            if run['kind'] == 'image' and run.get('conversion') != 'ole_preview')
-
-
-def has_figures(card):
-    return any(figures(prompt_blocks(card)))
-
-
-def missing_figure_reference(card):
-    blocks = list(prompt_blocks(card))
-    return (not any(figures(blocks)) and not any(b['kind'] == 'table' for b in blocks)
-            and bool(FAMILY_FIGURE.search(''.join(map(block_text, blocks)))))
-
-
-def card_blocks(card):
-    return [*prompt_blocks(card), *card['answer'],*card['solution'],
-            *card.get('source_visual',[]),*card.get('solution_visual',[]),
-            *card.get('pending_solution',[])]
-
-
-def asset_refs(card):
-    for run in all_runs(card_blocks(card)):
-        if run['kind']=='image':
-            yield run
-        yield from run.get('original_assets', [])
 
 
 def has_family_version(db):

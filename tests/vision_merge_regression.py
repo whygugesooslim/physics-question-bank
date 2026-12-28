@@ -48,6 +48,20 @@ def exercise(db, root):
                 for table in ('questions', 'question_profiles', 'question_sources')]
 
     initial = snapshot()
+    for row in (submission('pending', stem_paragraphs=['待补']),
+                submission('pending', stem_paragraphs=[], figure_crops=[]),
+                submission('pending', options=[dict(label='A', paragraphs=['待核']), *TEMPLATE['options'][1:]]),
+                submission('pending', parts=[dict(paragraphs=['求加速度。'],
+                                                  options=[dict(label='A', paragraphs=['待补'])])]),
+                submission('pending', answer='待核'),
+                submission('pending', solution_paragraphs=['见原卷评分解答。'])):
+        result, = run(db, row)
+        assert result['outcome'] == 'needs_review' and any('占位' in issue for issue in result['issues'])
+        assert snapshot() == initial and not list((root/'cards').iterdir())
+    for row in (submission('part', stem_paragraphs=[], figure_crops=[], parts=[dict(paragraphs=['求 $a$。'])]),
+                submission('part', stem_paragraphs=[])):
+        card, *_ = vision.build_card(record('part'), [row], init_db.config(), FIXTURE/'scans', '4d-v2')
+        assert card['status'] == 'ready', card['issues']
     for first, second in [('B', 'A'), ('A', 'B')]:
         results = run(db, submission('a', first), submission('b', second))
         assert all(r['outcome'] == 'needs_review' and '同题标准答案冲突' in r['issues'] for r in results)
@@ -66,6 +80,7 @@ def exercise(db, root):
     issued = snapshot()
     assert list(map(len, issued)) == [1, 1, 3]
     assert run(db, submission('b', profile=None))[0]['outcome'] == 'already_attached'
+    assert run(db, submission('pending', profile=None, solution_paragraphs=['待补']))[0]['outcome'] == 'needs_review'
     assert run(db, submission('d', 'A'))[0]['outcome'] == 'needs_review'
     results = run(db, submission('d'), submission('e', 'A'))
     assert all(r['outcome'] == 'needs_review' for r in results)

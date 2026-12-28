@@ -5,11 +5,13 @@ import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from unittest import TestCase
 
 import _test_setup  # Make sibling tools importable.
 
 from history_migration import migrate_history
 from init_db import BANK_META, SCHEMA, _BANK_SCHEMA, history_coverage
+from student_identity import StudentError
 from student_transfer import export_student, import_student
 
 STUDENT = '虚构甲'
@@ -25,7 +27,8 @@ def bank(db, question=True):
         db.execute("""INSERT INTO questions
             (id,family_id,content_hash,topic_code,topic_name,question_type,stem_text,
              has_images,has_solution,card_relpath,status)
-            VALUES ('Q1','F1','hash-1','P1','运动','单选','合成题',0,0,'fixture','incomplete')""")
+            VALUES ('Q1','F1','hash-1','P1','运动','单选','合成题',0,0,'fixture','incomplete'),
+                   ('Q2','F2','hash-2','P1','运动','单选','另一题',0,0,'fixture2','incomplete')""")
         db.execute("""INSERT INTO question_profiles
             (question_id,rubric_version,facts,key_move,after_hint,skill_tags_json,derived_tags_json,review_status)
             VALUES ('Q1','4d-v2','','','','[]','[]','draft')""")
@@ -108,6 +111,54 @@ def case(box):
             db.execute('BEGIN IMMEDIATE')
             return import_student(db, data, database=path, root=path.parent)
 
+    # A legacy fact reserves its exact student key even without a profile.
+    for table in ('student_history', 'student_results'):
+        reserved = box / f'legacy-name-{table}.sqlite'
+        with closing(sqlite3.connect(reserved)) as db:
+            bank(db)
+            with db:
+                if table == 'student_history':
+                    db.execute("INSERT INTO student_history VALUES (?,'Q2','旧卷','旧题',?,NULL)", (ALIAS, AT))
+                else:
+                    db.execute("""INSERT INTO student_results(student,paper_number,question_id,status,recorded_at)
+                                  VALUES (?,'旧卷','Q2','wrong',?)""", (ALIAS, AT))
+            before = list(db.iterdump())
+            rejected = restore(db, reserved)
+            assert rejected['status'] == 'conflict' and rejected['conflicts'][0]['key'] == {'alias': ALIAS}
+            assert not any(rejected['inserted'].values()) and list(db.iterdump()) == before
+            with db:
+                db.execute('INSERT INTO students(student,updated_at) VALUES (?,?)', (STUDENT, AT))
+                db.execute('INSERT INTO student_aliases VALUES (?,?)', (ALIAS, STUDENT))
+            with TestCase().assertRaises(StudentError) as caught:
+                export_student(db, ALIAS, root=box)
+            assert caught.exception.code == 'STUDENT_AMBIGUOUS'
+            assert restore(db, reserved)['status'] == 'conflict'
+
+    outside = deepcopy(payload)
+    outside['rows']['student_results'][0]['question_id'] = 'Q2'
+    outside['references']['question_ids'].append('Q2')
+    external = deepcopy(outside)
+    rows = external['rows']
+    rows['packs'] = []
+    rows['student_history'] = [r for r in rows['student_history'] if r['pack_id'] is None]
+    rows['student_events'] = [r for r in rows['student_events'] if r['kind'] != 'adopt']
+    external['counts'] = {key: len(items) for key, items in rows.items()}
+    old_history = deepcopy(external)
+    old_history['rows']['student_results'] = []
+    old_history['rows']['student_history'].append(dict(
+        student=STUDENT, question_id='Q2', pack_number='包01', theme='旧用题', used_at=AT, pack_id=None))
+    old_history['counts'].update(student_results=0, student_history=2)
+
+    # Either kind of independent fact reserves the number even if its question is different.
+    for owner, original in (('student_results', external), ('student_history', old_history)):
+        reserved = box / f'{owner}.sqlite'
+        with closing(sqlite3.connect(reserved)) as db:
+            bank(db)
+            assert restore(db, reserved, original)['status'] == 'imported'
+            rejected = restore(db, reserved)
+            assert rejected['status'] == 'conflict' and rejected['conflicts'][0]['table'] == 'packs'
+            assert export_student(db, STUDENT, root=box) == original
+
     with closing(sqlite3.connect(destination)) as db:
         bank(db, question=False)
         try:
@@ -119,6 +170,31 @@ def case(box):
         assert not (dest_root / 'history_backups').exists()
         assert db.execute('SELECT count(*) FROM students').fetchone() == (0,)
         bank(db)
+        with TestCase().assertRaisesRegex(ValueError, '不在已采用包'):
+            restore(db, destination, outside)
+        mixed = deepcopy(payload)
+        mixed['rows']['student_history'].append(dict(old_history['rows']['student_history'][-1]))
+        mixed['counts']['student_history'] += 1
+        mixed['references']['question_ids'].append('Q2')
+        with TestCase().assertRaisesRegex(ValueError, '旧用题历史与已采用包同号'):
+            restore(db, destination, mixed)
+        mixed['rows']['student_history'][-1]['pack_id'] = 'pack-1'
+        with TestCase().assertRaisesRegex(ValueError, '用题历史与采用清单不符'):
+            restore(db, destination, mixed)
+        partial = deepcopy(payload)
+        pack = partial['rows']['packs'][0]
+        changed_lock = json.loads(pack['lock_json'])
+        changed_lock['ordered_items'].append(dict(position=2, question_id='Q2', part_id=''))
+        pack['lock_json'] = json.dumps(changed_lock)
+        partial['references']['question_ids'].append('Q2')
+        with TestCase().assertRaisesRegex(ValueError, '整题集合'):
+            restore(db, destination, partial)
+        linked = next(r for r in partial['rows']['student_history'] if r['pack_id'])
+        partial['rows']['student_history'].append(dict(linked, question_id='Q2', pack_id=None))
+        partial['counts']['student_history'] += 1
+        with TestCase().assertRaisesRegex(ValueError, '整题集合'):
+            restore(db, destination, partial)  # Unlinked history cannot supply a missing adopted item.
+        assert not db.execute('SELECT 1 FROM students').fetchone()
         bad = deepcopy(payload)
         bad['counts']['student_history'] += 1
         try:
@@ -157,6 +233,10 @@ def case(box):
                 None, 'partial', 1)
         repeated = restore(db, destination)
         assert repeated['status'] == 'unchanged' and not any(repeated['inserted'].values())
+        for owner, original in (('student_results', external), ('student_history', old_history)):
+            rejected = restore(db, destination, original)
+            assert rejected['status'] == 'conflict' and rejected['conflicts'][0]['table'] == owner
+            assert not any(rejected['inserted'].values()) and export_student(db, STUDENT, root=dest_root) == payload
         changed = deepcopy(payload)
         changed['rows']['students'][0]['notes'] = '另一版本'
         changed['rows']['student_results'][0]['error_reason'] = '另一个错因'
@@ -171,6 +251,25 @@ def case(box):
         backup, = (dest_root / 'history_backups').glob('*.sqlite3')
         with closing(sqlite3.connect(backup)) as saved:
             assert saved.execute('SELECT count(*) FROM students').fetchone() == (0,)
+
+        # Preserve pre-existing collisions when exporting, or when retrying the identical snapshot.
+        with db:
+            db.execute("INSERT INTO student_history VALUES (?,?,?,?,?,NULL)", (STUDENT, 'Q2', '包01', '旧用题', AT))
+            db.execute("""INSERT INTO student_results(student,question_id,paper_number,status,recorded_at)
+                       VALUES (?,'Q2','包01','wrong',?)""", (STUDENT, AT))
+        legacy = export_student(db, STUDENT, root=dest_root)
+        assert legacy['counts']['student_history'] == 3 and legacy['counts']['student_results'] == 2
+        assert restore(db, destination, legacy)['status'] == 'unchanged'
+        with db:
+            db.execute("DELETE FROM student_history WHERE pack_id='pack-1'")
+        legacy = export_student(db, STUDENT, root=dest_root)
+        assert legacy['counts']['student_history'] == 2 and restore(db, destination, legacy)['status'] == 'unchanged'
+        # An unrelated old gap must not prevent a new result for another paper.
+        update = deepcopy(legacy)
+        update['rows']['student_results'].append(dict(update['rows']['student_results'][0], paper_number='外卷09'))
+        update['counts']['student_results'] += 1
+        assert restore(db, destination, update)['inserted']['student_results'] == 1
+        assert db.execute('SELECT count(*) FROM student_history WHERE pack_id IS NOT NULL').fetchone() == (0,)
 
     with closing(sqlite3.connect(missing_path)) as db:
         bank(db)

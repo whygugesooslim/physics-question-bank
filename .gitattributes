@@ -1,5 +1,7 @@
 # 词表摘要与索引绑定，题卡及插图按原始字节分发。
+/config/concept_annotation_prompt.txt text eol=lf
+/config/concept_annotation_prompt_v7.txt text eol=lf
 /config/concepts.json text eol=lf
+/tools/omml.py whitespace=cr-at-eol
 /examples/gaokao_sample/** -text
 *.sqlite3 binary
-/config/concept_annotation_prompt.txt text eol=lf

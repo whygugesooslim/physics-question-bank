@@ -78,13 +78,18 @@ def import_legacy(root):
     filename.write_text(json.dumps(payload), encoding='utf-8')
 
     def connect(*, readonly):
-        assert list((root/'history_backups').glob('*.sqlite3'))
+        # Opening and identifying the main bank must precede recovery-point creation.
         conn = init_db.connect(readonly=readonly)
         conn.execute('PRAGMA cache_size=2')
         return conn
 
+    def upgrade(conn):
+        assert list((root/'history_backups').glob('*.sqlite3'))
+        init_db.ensure_student_schema(conn)
+
     with (patch.object(init_db, 'DB', path), patch.object(student_profile, 'DB', path),
           patch.object(student_profile, 'ROOT', root), patch.object(student_profile, 'connect', connect),
+          patch.object(student_profile, 'ensure_student_schema', upgrade),
           patch.object(student_transfer, 'backup_database', side_effect=AssertionError('backup inside import'))):
         args = Namespace(command='import', file=filename)
         assert student_profile.run_profile_command(args)['status'] == 'imported'

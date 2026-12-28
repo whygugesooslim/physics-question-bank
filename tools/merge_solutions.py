@@ -9,8 +9,9 @@ from unicodedata import normalize
 from lxml import etree
 
 from answer_sections import choice_key
+from card_content import all_runs, block_text, has_content, has_prompt
 from card_store import install_revision, read_card
-from ingest_docx import all_runs, block_text, paragraph, shape, xml
+from ingest_docx import paragraph, shape, xml
 from init_db import connect, json_line
 from profile_rules import (ProfileError, get_active_rubric_version, get_whole_profiles,
                            require_active_rubric_version, validate_whole_profile)
@@ -131,7 +132,7 @@ def update(db, card):
 
 def prepare_solution(card, submitted):
     """Apply the answer and explanation checks in memory."""
-    if (not card['answer'] or set(card.get('issues',[])) & ANSWER_WARNINGS or
+    if (not has_content(card['answer']) or set(card.get('issues',[])) & ANSWER_WARNINGS or
             text_for(card['answer']).startswith(('见解析','见原卷','略'))):
         return 'no_verifiable_standard'
     comparisons=[compare_answer(card,answer) for answer,_,_ in submitted]
@@ -140,9 +141,9 @@ def prepare_solution(card, submitted):
         card['solution_review']={'state':'conflict', 'derived_answers':[
             answer for (answer,_,_),result in zip(submitted,comparisons) if result is False]}
         return 'solution_conflict'
-    accepted=[solution for (_,solution,proof),result in zip(submitted,comparisons)
-              if result is True and proof is True]
-    if not accepted:
+    accepted=[solution for (answer,solution,proof),result in zip(submitted,comparisons)
+              if result is True and proof is True and has_content(answer) and has_content(solution)]
+    if not accepted or not has_prompt(card.get('stem', []), card.get('parts', []), card.get('options', [])):
         return 'not_verified'
     # Prefer the shortest among independently verified explanations.
     card['solution']=min(accepted,key=lambda items:(len(text_for(items)),json_line(items)))

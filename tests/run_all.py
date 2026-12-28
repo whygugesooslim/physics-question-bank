@@ -13,6 +13,7 @@ SCRIPTS = (
     'concept_regression.py',
     'test_annotation_cli.py',
     'semantic_regression.py',
+    'question_qa_regression.py',
     'sample_bank_regression.py',
     'vision_merge_regression.py',
     'figure_regression.py',
@@ -21,6 +22,8 @@ SCRIPTS = (
     'history_migration_regression.py',
     'pack_selection_regression.py',
     'pack_adoption_regression.py',
+    'teaching_tasks_regression.py',
+    'teaching_scope_regression.py',
     'student_events_regression.py',
     'student_transfer_regression.py',
 )

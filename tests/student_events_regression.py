@@ -102,6 +102,18 @@ def schema_and_identity(db, root):
     with rejects('STUDENT_UNRESOLVED'):
         note(db, 'unresolved', '内容', student='陌生人')
     assert snapshot(db, 'SELECT alias,student FROM student_aliases') == [(ALIAS, LIN)]
+    with db:
+        db.execute("INSERT INTO student_history(student,question_id,pack_number,theme) VALUES ('旧名',?,'01','旧卷')",
+                   (QUESTION,))
+        with rejects('ALIAS_CONFLICT'):
+            set_alias(db, student=QIAO, alias='旧名')
+        assert init_db.used_questions(db, '旧名')[0] == {QUESTION}
+        db.execute("INSERT INTO student_aliases VALUES ('旧名',?)", (QIAO,))
+        for lookup in (taught_scope, init_db.used_questions):
+            with rejects('STUDENT_AMBIGUOUS'):
+                lookup(db, '旧名')
+        assert init_db.used_questions(db, QIAO) == (set(), set())
+        db.rollback()
 
 
 def event_progress(db):
@@ -174,12 +186,16 @@ def event_progress(db):
 def adoption(db, root):
     lock = dict(pack_id='fixture-pack', student=LIN, pack_number='练习05', theme='虚构主题',
                 rubric_version='4d-v1', spec_hash='fixture-spec', lock_hash='fixture-lock',
-                resolved_spec=dict(student=LIN, history_policy='strict', family_policy='strict'),
-                ordered_items=[dict(position=n, question_id=f'fixture-q{ident}', part_id='')
+                resolved_spec=dict(student=LIN, history_policy='strict', family_policy='strict',
+                                   groups=[dict(id='events', count=2, filters={})]),
+                ordered_items=[dict(position=n, question_id=f'fixture-q{ident}', part_id='', group='events')
                                for n, ident in enumerate((3, 2), 1)])
     audit = dict(warnings=[])
+    # This event transaction fixture has no card files. Exercise both QA calls before writing.
+    decisions = {item['question_id']: dict(bucket=0) for item in lock['ordered_items']}
     with patch.object(pack_adoption, 'read_lock', return_value=lock), \
             patch.object(pack_adoption, 'validated_snapshot', return_value=(lock, [])) as validated, \
+            patch.object(pack_adoption, 'check_questions', return_value=decisions) as checked, \
             patch('pack_audit.verify_layout_audit', return_value=audit):
         with db:
             init_db.ensure_concept_tables(db)
@@ -210,7 +226,9 @@ def adoption(db, root):
         with db:
             assert record_adopt_event(db, lock, result['adopted_at'])['status'] == 'already_recorded'
         assert before == (state(db), snapshot(db, 'SELECT * FROM student_history'))
-        assert validated.call_count == 2
+        assert validated.call_count == checked.call_count == 2
+        assert all(call.args[1] == lock['ordered_items'] and call.kwargs['teaching_plan'] is None
+                   for call in checked.call_args_list)
     events = snapshot(db, "SELECT event_id,source,raw_text,structured_json FROM student_events WHERE kind='adopt'")
     assert len(events) == 1 and events[0][:3] == ('adopt:fixture-pack', 'system', '')
     assert json.loads(events[0][3])['pack_id'] == 'fixture-pack'
@@ -222,7 +240,9 @@ def event_results(db):
     note(db, 'mark', '练习05第二题答错了', '2025-02-01')
     row = dict(pack_number='练习05', ordinal=2, status='wrong', assistance='independent', reviewed=1,
                error_type='unknown', error_reason='批改原话', evidence='第二题答错了')
-    for bad, code in ((row | {'ordinal': 3}, 'INVALID_ORDINAL'), (row | {'ordinal': True}, 'INVALID_ORDINAL'),
+    by_id = dict(paper_number='练习05', question_id='fixture-q2', status='wrong', evidence=row['evidence'])
+    for bad, code in ((by_id, 'INVALID_ORDINAL'), (row | {'ordinal': 3}, 'INVALID_ORDINAL'),
+                      (row | {'ordinal': True}, 'INVALID_ORDINAL'),
                       (row | {'question_id': 'fixture-q3'}, 'INVALID_PAYLOAD'),
                       (row | {'pack_number': '旧包'}, 'PACK_NOT_ADOPTED'),
                       (dict(paper_number='外卷', status='wrong', evidence=row['evidence']), 'INVALID_PAYLOAD')):
@@ -277,6 +297,21 @@ def event_results(db):
 
 
 def cli_records(db):
+    outside = dict(student=ALIAS, paper_number='练习05', question_id=QUESTION, status='wrong')
+    inside = dict(outside, question_id='fixture-q3')
+    before = state(db)
+    with db, rejects('INVALID_ORDINAL'):
+        record_rows(db, [inside, outside])
+    assert state(db) == before
+    with db:
+        batch = [inside, dict(outside, student=QIAO)]
+        saved = record_rows(db, batch)
+        assert saved['inserted'] == 2 and record_rows(db, batch)['inserted'] == 0
+        contents = [json.loads(r[0])['results'][0] for r in db.execute(
+            'SELECT structured_json FROM student_events WHERE event_id IN (?,?) ORDER BY student',
+            saved['event_ids'])]
+        assert [r.get('ordinal') for r in contents if r['question_id'] == 'fixture-q3'] == [1]
+        assert 'ordinal' not in next(r for r in contents if r['question_id'] == QUESTION)
     row = dict(student=ALIAS, paper_number='外卷12', question_id=QUESTION, status='partial', max_score='4',
                assistance='unknown', error_type='omission', reviewed='1')
     before = state(db)
@@ -304,7 +339,7 @@ def cli_records(db):
 def main():
     with TemporaryDirectory(prefix='physics-student-events-') as directory:
         root = Path(directory).resolve()
-        with patch.object(init_db, 'DB', root / 'bank.sqlite3'), closing(init_db.connect()) as db:
+        with patch.object(init_db, 'DB', root / 'bank.sqlite3'), closing(init_db.connect(create=True)) as db:
             legacy_fixture(db)
             schema_and_identity(db, root)
             event_progress(db)

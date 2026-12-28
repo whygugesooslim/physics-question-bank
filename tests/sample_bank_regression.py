@@ -7,12 +7,17 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
 
 import pdfplumber
 
 from _test_setup import ROOT
 from export_sample_bank import verify
 from init_db import SAMPLE_ROOT, connect
+from pack_lock import PackError, check_delivery_path, read_lock
+from pack_adoption import adopt_pack
+from check_pack import _swap_template
 from build_semantic_index import semantic_scores
 from pdf_io import open_pdf_render, render_page_image
 from query_bank import parse_args, query
@@ -23,9 +28,19 @@ def check_export(folder):
                    cwd=folder.parent, stdout=subprocess.DEVNULL, check=True)
     audit = json.loads((folder / 'layout_audit.json').read_text(encoding='utf-8'))
     assert not audit['hard_failures']
+    lock = read_lock(folder / 'pack_lock.json')
+    assert lock['student'] is None and lock['resolved_spec']['sample'] is True
+    check = TestCase()
+    with patch('sqlite3.connect', side_effect=AssertionError('示例卷不应访问主库')):
+        for action, arg in ((adopt_pack, folder), (_swap_template, lock)):
+            with check.assertRaises(PackError) as exc:
+                action(arg)
+            assert exc.exception.details['code'] == 'SAMPLE_READ_ONLY'
     for title in ('学生版', '答案版'):
-        assert (folder / f'{title}.docx').stat().st_size > 0
-        path = folder / f'{title}.pdf'
+        stem = audit['editions']['student' if title == '学生版' else 'teacher']
+        assert stem.endswith('_' + title)
+        assert (folder / f'{stem}.docx').stat().st_size > 0
+        path = folder / f'{stem}.pdf'
         # Headless conversion can leave spaces where the CJK glyphs should be.
         with pdfplumber.open(path) as doc:
             chars = [c for c in doc.pages[0].chars if c['text'] in '万有引力与宇宙航行']
@@ -55,6 +70,15 @@ def main():
             return subprocess.run([sys.executable, '-S', *args], cwd=tmp,
                                   capture_output=True, check=True, encoding='utf-8')
 
+        check = TestCase()
+        with check.assertRaises(ValueError):
+            connect(root=SAMPLE_ROOT)
+        with check.assertRaises(PackError):
+            check_delivery_path(SAMPLE_ROOT / 'draft', None)
+        for tool, args in (('query_bank', []), ('build_exam', ['--ids', 'Q' + '0' * 24])):
+            denied = subprocess.run([sys.executable, ROOT / 'tools' / f'{tool}.py', '--sample',
+                                     '--student', '测试', *args], cwd=tmp, capture_output=True, encoding='utf-8')
+            assert denied.returncode == 2 and '--student' in denied.stderr, denied.stderr
         demo = run(ROOT / 'examples/demo.py')
         assert '279 题' in demo.stdout and '保留 5 道题' in demo.stdout
         cli = run(ROOT / 'tools/query_bank.py', '--sample', '--json', '--with-meta',

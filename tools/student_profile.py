@@ -4,15 +4,17 @@ from collections import Counter, defaultdict
 from contextlib import closing
 import csv
 from datetime import datetime, timezone
+from functools import cache
 import json
 from pathlib import Path
 import sqlite3
 
 from check_pack import PackError, _history, allocate, family_reuse, practice_candidates, resolve_pack_scope
-from init_db import DB, ROOT, config, connect, ensure_pack_schema, ensure_student_schema, history_coverage
+from init_db import (DB, ROOT, config, connect, ensure_pack_schema, ensure_student_schema,
+                     history_coverage, main_db_path, student_upgrade_needed)
 from pack_lock import read_json
 from query_bank import resolve_query_spec
-from student_events import StudentError, add_note, apply_event, record_rows, resolve_student, set_alias
+from student_events import StudentError, add_note, apply_event, record_rows, set_alias
 from student_performance import TITLE, mastery, photo_clues, primary_concept, progress_scope, resolve_existing_student
 from profile_rules import RATED_SQL, get_active_rubric_version
 
@@ -31,7 +33,7 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
 
-def upsert(db, args):
+def upsert(db, args, *, before_write=None):
     no_legacy = getattr(args, 'no_legacy_history', False)
     try:
         args.student = resolve_existing_student(db, args.student)
@@ -39,16 +41,21 @@ def upsert(db, args):
         if exc.code != 'STUDENT_UNRESOLVED':
             raise
     fields = {key: getattr(args, key) for key in PROFILE_FIELDS if getattr(args, key) is not None}
+    if no_legacy:
+        coverage = history_coverage(db, args.student)
+        if coverage['status'] == 'unknown' and not coverage['sources']:
+            fields['history_status'] = 'complete'
+    existing = db.execute('SELECT * FROM students WHERE student=?', (args.student,)).fetchone()
+    if existing and all(existing[key] == value for key, value in fields.items()):
+        return dict(existing)
+    if before_write:
+        before_write()
     fields['updated_at'] = timestamp()
     columns = ','.join(fields)
     setters = ','.join(f'{key}=excluded.{key}' for key in fields)
     marks = ','.join('?' for _ in fields)
     db.execute(f'INSERT INTO students(student,{columns}) VALUES (?,{marks}) '
                f'ON CONFLICT(student) DO UPDATE SET {setters}', (args.student, *fields.values()))
-    if no_legacy:
-        coverage = history_coverage(db, args.student)
-        if coverage['status'] == 'unknown' and not coverage['sources']:
-            db.execute("UPDATE students SET history_status='complete' WHERE student=?", (args.student,))
     return dict(db.execute('SELECT * FROM students WHERE student=?', (args.student,)).fetchone())
 
 
@@ -477,14 +484,24 @@ def run_profile_command(args):
     if command == 'weakness' and args.limit < 1:
         raise ValueError('--limit 须为正整数')
     if command == 'import':
-        from history_migration import backup_database
         payload = read_json(args.file)
-        # Schema upgrades may already hold an exclusive lock before the first INSERT.
-        backup_database(DB)
     with closing(connect(readonly=readonly)) as db, db:
         db.execute('BEGIN' if readonly else 'BEGIN IMMEDIATE')
         if not readonly:
-            ensure_student_schema(db)
+            from history_migration import backup_database
+            database = main_db_path(db)
+
+            @cache
+            def before_write():
+                backup_database(database)
+
+            # Reserve the writer first. A schema migration may acquire an exclusive lock.
+            upgrade = student_upgrade_needed(db, packs=command == 'import')
+            if upgrade:
+                before_write()
+                ensure_student_schema(db)
+                if command == 'import':
+                    ensure_pack_schema(db)
         if command == 'show':
             return show(db, args.student)
         if command == 'weakness':
@@ -493,34 +510,24 @@ def run_profile_command(args):
         if command == 'mastery':
             return mastery(db, resolve_existing_student(db, args.student), get_active_rubric_version(db))
         if command == 'upsert':
-            return upsert(db, args)
+            return upsert(db, args, before_write=before_write)
         if command == 'record':
-            return record_rows(db, read_results(args))
+            return record_rows(db, read_results(args), before_write=before_write)
         if command == 'alias':
-            student = resolve_student(db, args.student)
-            try:
-                owner = resolve_existing_student(db, args.alias.strip())
-            except StudentError as exc:
-                if exc.code != 'STUDENT_UNRESOLVED':
-                    raise
-            else:
-                if owner != student:
-                    raise StudentError('ALIAS_CONFLICT', '别名已由另一学生使用', alias=args.alias, student=owner)
-            return set_alias(db, student=student, alias=args.alias)
+            return set_alias(db, student=args.student, alias=args.alias, before_write=before_write)
         if command == 'note':
             return add_note(db, student=args.student, text=args.text, event_id=args.event_id,
                             occurred_at=args.occurred_at, kind=args.kind, corrects_event_id=args.corrects_event,
-                            source=args.source)
+                            source=args.source, before_write=before_write)
         if command == 'ingest':
-            return apply_event(db, args.event, read_json(args.file))
+            return apply_event(db, args.event, read_json(args.file), before_write=before_write)
         if command == 'export':
             from student_transfer import export_student
 
             return export_student(db, resolve_existing_student(db, args.student), root=ROOT)
         from student_transfer import import_student
 
-        ensure_pack_schema(db)
-        result = import_student(db, payload, database=DB, root=ROOT, backup_created=True)
+        result = import_student(db, payload, database=database, root=ROOT, backup_created=upgrade)
         if result['status'] == 'conflict':
             db.rollback()
         return result

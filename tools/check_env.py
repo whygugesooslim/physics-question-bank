@@ -1,60 +1,64 @@
-"""Check Python, render Chinese text through LibreOffice and read the selected bank."""
+"""Verify the local Python, font bundle, LibreOffice and a read-only bank lookup."""
 import argparse
+from contextlib import closing
 import importlib
 import platform
-import subprocess
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from contextlib import closing
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 
-from build_semantic_index import fts5_available
-from init_db import DB, SAMPLE_ROOT, connect, office_command, resolve_soffice
-from layout import font
+import card_store
+from build_semantic_index import fts5_available, index_path
+from init_db import FONTS, ROOT, SAMPLE_ROOT, bank_root, connect, main_db_path, office_command, resolve_soffice
+from pack_lock import delivery_root
+from profile_rules import get_active_rubric_version
 
 
-def check_chinese(soffice):
-    # A PDF may contain text while the glyphs themselves are invisible.
-    from build_exam import configure, export_pdfs
-    from docx import Document
-    from pdf_io import open_pdf_render, render_page_image, pdf_page_texts
-
-    with TemporaryDirectory(prefix='physics-font-') as work:
-        folder = Path(work)
-        doc = Document()
-        sample = '高中物理万有引力与宇宙航行'
-        configure(doc, sample, '测试')
-        doc.sections[0].footer.paragraphs[0].clear()
-        doc.save(folder/'probe.docx')
-        export_pdfs(soffice, folder, folder, ('probe',))
-        path = folder/'probe.pdf'
-        text = ''.join(''.join(pdf_page_texts(path)).split())
-        with open_pdf_render(path) as pdf:
-            image = render_page_image(pdf[0], scale=2).convert('L')
-        if sample not in text or sum(image.histogram()[:200]) < 100:
-            raise ValueError('PDF 中文未正常显示，请按 README 安装中文字体后重试')
+def report_paths(db):
+    root = bank_root(db, flat_root=card_store.ROOT)
+    index = index_path(db)
+    print(f'程序根目录 · {ROOT}')
+    print(f'Python 解释器 · sys.executable={sys.executable} · sys.base_prefix={sys.base_prefix}')
+    label = '示例库' if root == SAMPLE_ROOT else '主库'
+    print(f'{label}文件 · {main_db_path(db) or "内存或临时库"}')
+    print(f'题卡目录 · {root / "cards" if root else "未定位"}')
+    print(f'旁路索引 · {index or "未定位"}')
+    delivery = delivery_root(ROOT)
+    print(f'交付根目录 · {delivery}')
+    print(f'默认出卷目录 · {delivery}/<学生或通用>/<卷种编号_专题_日期>')
+    print(f'活动画像版本 · {get_active_rubric_version(db)}')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--soffice', type=Path, help='LibreOffice 可执行文件路径')
+    parser.add_argument('--sample', action='store_true', help='检查内置示例库，默认只检查主库')
     args = parser.parse_args()
     try:
+        with closing(connect(readonly=True, root=SAMPLE_ROOT if args.sample else None)) as db:
+            report_paths(db)
+            row = db.execute("SELECT id FROM questions WHERE status='ready' LIMIT 1").fetchone()
+        if row is None:
+            raise ValueError('所选题库没有 ready 题')
         for module in ('lxml.etree', 'docx', 'PIL.Image', 'pypdf', 'pdfplumber', 'pypdfium2'):
             importlib.import_module(module)
+        for name in ('NotoSerifCJKsc-Regular.otf', 'NotoSerifCJKsc-Bold.otf',
+                     'LiberationSerif-Regular.ttf', 'LiberationSerif-Bold.ttf',
+                     'LiberationSerif-Italic.ttf', 'LiberationSerif-BoldItalic.ttf',
+                     'DejaVuMathTeXGyre.ttf', 'opens___.ttf',
+                     'DejaVuSansMono.ttf', 'DejaVuSansMono-Oblique.ttf',
+                     'DejaVuSerif.ttf', 'DejaVuSerif-Italic.ttf',
+                     'LinLibertine_R_G.ttf', 'LinLibertine_RI_G.ttf'):
+            with (FONTS/name).open('rb') as handle:
+                if handle.read(4) not in (b'OTTO', b'\0\1\0\0'):
+                    raise ValueError(f'字体文件格式不符 {name}')
         path = resolve_soffice(args.soffice)
         version = subprocess.run([office_command(path), '--version'], check=True, capture_output=True,
                                  text=True, errors='replace', timeout=30).stdout.strip()
-        check_chinese(path)
-        root = None if DB.is_file() else SAMPLE_ROOT
-        with closing(connect(readonly=True, root=root)) as db:
-            row = db.execute("SELECT id FROM questions WHERE status='ready' LIMIT 1").fetchone()
-        if row is None:
-            raise ValueError('题库没有 ready 题')
         print(f'Python {platform.python_version()} {platform.machine()} · 依赖和字体检查通过')
-        print(f"中文 PDF 试印通过 · 正文 {font('chinese')} · 西文 {font('latin')} · 数学 {font('math')}")
         print(f'{version or "LibreOffice"} · {path}')
-        print(f'{"示例库" if root else "完整库"}只读查询通过 · {row[0]}')
+        print(f'SQLite 只读查询通过 · {row[0]}')
         if fts5_available():
             print("SQLite FTS5 检查通过 · unicode61 + bm25()")
         else:

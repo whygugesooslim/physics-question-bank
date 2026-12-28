@@ -1,10 +1,8 @@
 """Paper specification and PDF checks for the Guangdong physics mock exam."""
-import json
 import re
 
-from pdf_io import pdf_page_texts_and_images
-
 from card_store import CARD_ID
+from pack_lock import read_json
 
 SECTIONS = (
     ('一、单项选择题', '本题共 7 小题，每小题 4 分，共 28 分。每小题只有一个选项符合题意。'),
@@ -16,14 +14,34 @@ PAPER_TOTAL = '页，15 小题，满分 100 分。考试用时 75 分钟。'
 DEFAULT_POINTS = (7, 9, 10, 13, 15)
 DEFAULT_SPACES = (3, 3.5, 4.5, 5, 6)
 NON_CHOICE = {'实验', '计算', '填空'}
+SCOPE_FIELDS = {'allowed_topics', 'up_to', 'scope_mode', 'history_policy'}
 
 
-def load_spec(path):
-    raw = json.loads(path.read_text(encoding='utf-8'))
-    keys = {'title', 'subtitle', 'single_choice', 'multiple_choice', 'non_choice', 'kind', 'number', 'show_source'}
+def load_spec(path, *, student=None, pack_number=None, scope=None):
+    raw = read_json(path)
+    keys = {'title', 'subtitle', 'single_choice', 'multiple_choice', 'non_choice', 'kind', 'number',
+            'show_source', 'student', 'pack_number'} | SCOPE_FIELDS
     if not isinstance(raw, dict) or raw.keys() - keys:
-        raise ValueError('卷单须为对象，仅支持 title、subtitle、single_choice、multiple_choice、'
-                         'non_choice、kind、number、show_source')
+        raise ValueError('卷单须为对象，仅支持 ' + '、'.join(sorted(keys)))
+    supplied = dict(scope or {})
+    if supplied.keys() - SCOPE_FIELDS:
+        raise ValueError('广东卷范围参数仅支持 ' + '、'.join(sorted(SCOPE_FIELDS)))
+    if student is not None:
+        supplied['student'] = student
+    if pack_number is not None:
+        supplied['pack_number'] = pack_number
+    for field, value in supplied.items():
+        if field in raw and raw[field] != value:
+            raise ValueError(f'广东卷单与命令行的 {field} 冲突')
+        raw[field] = value
+    binding = {}
+    if raw.keys() & (SCOPE_FIELDS | {'student', 'pack_number'}):
+        for field in ('student', 'pack_number'):
+            value = raw.get(field)
+            if not isinstance(value, str) or not value.strip() or value != value.strip():
+                raise ValueError('个人广东卷须同时提供 student 和 pack_number，均为无首尾空白的非空字符串')
+            binding[field] = value
+        binding['scope'] = {field: raw[field] for field in SCOPE_FIELDS if field in raw}
     show_source = raw.get('show_source', False)
     if type(show_source) is not bool:
         raise ValueError('show_source 须为布尔值')
@@ -35,8 +53,8 @@ def load_spec(path):
     kind = raw.get('kind', '模拟卷')
     if not isinstance(kind, str) or not kind.strip():
         raise ValueError('kind 须为非空字符串')
-    pack_number = raw.get('number')
-    if pack_number is not None and (type(pack_number) is not int or pack_number < 0):
+    display_number = raw.get('number')
+    if display_number is not None and (type(display_number) is not int or display_number < 0):
         raise ValueError('number 须为非负整数')
     ids, points, spaces = [], [], []
     for key, label, count, value in (
@@ -71,20 +89,27 @@ def load_spec(path):
     if total != 54:
         raise ValueError(f'非选择题分值合计为 {total} 分，须为 54 分')
     return dict(title=title.strip(), subtitle=subtitle.strip(), kind=kind.strip(),
-                number=pack_number, ids=ids, points=points, spaces=spaces, show_source=show_source)
+                number=display_number, ids=ids, points=points, spaces=spaces, show_source=show_source, **binding)
+
+
+def check_slot(n, ident, question_type, *, has_solution):
+    """Only section type and solution availability are mandatory during swaps and rendering."""
+    expected = {'单选'} if n <= 7 else {'多选'} if n <= 10 else NON_CHOICE
+    if question_type not in expected:
+        label = '单选' if n <= 7 else '多选' if n <= 10 else '实验、计算或填空'
+        raise ValueError(f'第 {n} 题须为{label}，实际为{question_type}（{ident}）')
+    if not has_solution:
+        raise ValueError(f'第 {n} 题缺少解析（{ident}）')
 
 
 def check_types(items):
     for n, (card, _) in enumerate(items, 1):
-        expected = {'单选'} if n <= 7 else {'多选'} if n <= 10 else NON_CHOICE
-        if card['question_type'] not in expected:
-            label = '单选' if n <= 7 else '多选' if n <= 10 else '实验、计算或填空'
-            raise ValueError(f'第 {n} 题须为{label}，实际为{card["question_type"]}（{card["id"]}）')
-        if not card['solution']:
-            raise ValueError(f'第 {n} 题缺少解析（{card["id"]}）')
+        check_slot(n, card['id'], card['question_type'], has_solution=bool(card['solution']))
 
 
 def review_pdf(path, points, answer):
+    from pdf_io import pdf_page_texts_and_images
+
     pages, images = pdf_page_texts_and_images(path)
     footer = r'(?m)^(?:学生版|答案版)\s*·\s*第\s*\d+\s*页[ \t]*$'
     if not pages or any(not re.sub(footer,'',page).strip() for page in pages):

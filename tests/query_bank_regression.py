@@ -336,7 +336,7 @@ def main():
         for folder in ('tools', 'db', 'config'):
             (box/folder).mkdir()
         for tool in ('query_bank', 'backfill_sources', 'init_db', 'profile_rules', 'card_store',
-                     'build_concepts', 'build_semantic_index'):
+                     'build_concepts', 'build_semantic_index', 'student_identity'):
             shutil.copyfile(ROOT/f'tools/{tool}.py', box/f'tools/{tool}.py')
         for name in ('taxonomy.json', 'concepts.json'):
             shutil.copyfile(ROOT/'config'/name, box/'config'/name)
@@ -352,6 +352,13 @@ def main():
         check_query(run)
         check_backfill(run, path)
         check_shared_query(run, path)
+        for invalid in ('', '  ', '不存在的学生'):
+            assert not run('query_bank', '--student', invalid, '--json', exit_code=2)
+        with sqlite3.connect(path) as db:
+            db.execute("INSERT INTO student_aliases VALUES ('学生','学生乙')")
+        db.close()
+        assert not run('query_bank', '--student', '学生', '--json', exit_code=2)
+        assert run('query_bank', '--student', '乙同学', '--json')
     print('query CLI, shared pack filters, ordering, paging, JSON and source backfill passed')
 
 

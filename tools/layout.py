@@ -262,8 +262,8 @@ def check_header(kind, topic, number, *, today=None):
     return kind, topic, title, f'{topic}　{stamp}', warnings
 
 
-def header_directory(kind, number, *, today=None):
-    """Directory name for a work draft: kind, zero-padded number and generation date."""
+def header_directory(kind, number, topic, *, today=None):
+    """Shared folder and file stem, matching the visible title and subtitle."""
     from datetime import date
 
     header = layout()['header']
@@ -271,10 +271,16 @@ def header_directory(kind, number, *, today=None):
         label = f'{number:0{header["number_digits"]}d}'
     elif isinstance(number, str) and number.strip().isdecimal():
         label = f'{int(number.strip()):0{header["number_digits"]}d}'
-    elif isinstance(number, str) and number.strip():
-        # Pack numbers that are not plain digits stay as the database identity they are.
-        label = number.strip()
     else:
         label = '未编号'
     stamp = (today or date.today()).strftime('%Y%m%d')
-    return f'{kind}_{label}_{stamp}'
+
+    def component(value):
+        return re.sub(r'[<>:"/\\|?*\x00-\x1f_]+', ' ', value).strip(' .')
+
+    title = (component(kind) or '试卷') + label
+    subject = component(topic) or '未命名专题'
+    stem = f'{title}_{subject}_{stamp}'
+    if len((stem + '_教师全本.docx').encode()) > 255:
+        raise ValueError('卷种或专题过长，请缩短后再出稿')
+    return stem

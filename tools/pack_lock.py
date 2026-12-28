@@ -7,7 +7,9 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from card_store import CARD_ID, card_directory, provenance, read_card
-from ingest_docx import asset_refs
+from card_content import asset_refs
+from init_db import ROOT, SAMPLE_ROOT
+from layout import header_directory, practice_number
 from profile_rules import DIMENSIONS, PROFILE_COLUMNS, validate_whole_profile
 
 
@@ -70,10 +72,12 @@ def _path(root, relative):
     return path
 
 
-def card_material(card, folder, target=None):
+def _card_material(card, folder, target=None):
     # The same card traversal used when publishing cards also finds retained OLE
     # inputs that the Word renderer may use in place of an image preview.
     render = {key: card[key] for key in ('question_type', 'stem', 'options', 'parts', 'answer', 'solution')}
+    if card.get('adapted') is True:
+        render['adapted'] = True
     assets = {}
     for ref in asset_refs(card):
         relative = ref['path']
@@ -99,7 +103,81 @@ def _card_relpath(ident):
     return f'cards/{ident}/card.json'
 
 
+def delivery_root(bank):
+    """A private deployment file binds this copy and user to one existing delivery link."""
+    bank = bank.resolve()
+    if not bank.is_dir():
+        raise PackError('DELIVERY_PATH_INVALID', '找不到题库，请先挂载题库所在的磁盘')
+    entry = bank / '交付'
+    config = bank / 'config/delivery_local.json'
+    if not config.exists() and not config.is_symlink():
+        if entry.is_symlink() or (entry.exists() and not entry.is_dir()):
+            raise PackError('DELIVERY_PATH_INVALID', '独立题库须使用自身的交付目录，外部链接需要本机交付配置')
+        return entry
+    try:
+        if not config.is_file() or config.resolve() != config:
+            raise ValueError('配置须为普通文件')
+        settings = read_json(config)
+        project, home, target = (Path(settings[key]) for key in ('project_root', 'user_home', 'delivery_root'))
+        if project != bank or home != Path.home().resolve():
+            raise ValueError('当前题库或用户目录与本机交付配置不符')
+        if (target == home or not target.is_relative_to(home) or target.is_relative_to(bank)
+                or target.resolve() != target or not target.is_dir()):
+            raise ValueError('本机交付目标必须是当前用户目录下已存在的独立实体目录')
+        if not entry.is_symlink() or entry.readlink() != target or entry.resolve() != target:
+            raise ValueError(f'题库交付链接须以绝对路径直接指向 {target}')
+        return target
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError) as exc:
+        raise PackError('DELIVERY_PATH_INVALID', f'请检查 {config} 和交付链接，{exc}') from exc
+
+
+def check_delivery_path(out, student, *, directory=None, spec=None, today=None):
+    """Validate archive paths before writing. Explicit scratch exports remain independent."""
+    delivery = delivery_root(ROOT)
+    supplied = Path(out).absolute()
+    output = supplied.resolve()
+    if output.is_relative_to(SAMPLE_ROOT):
+        raise PackError('DELIVERY_PATH_INVALID', '不能把试卷导出到只读示例库')
+    for base in (ROOT / '交付', delivery):
+        if supplied.is_relative_to(base) and output != delivery / supplied.relative_to(base):
+            raise PackError('DELIVERY_PATH_INVALID', '学生和卷次目录不能重定向')
+    if not output.is_relative_to(delivery):
+        if delivery != ROOT / '交付' and output.is_relative_to(delivery.parent / ROOT.name):
+            raise PackError('DELIVERY_PATH_INVALID', '不能在本机工作区另建题库，请使用配置的交付目录')
+        return output
+    parts = output.relative_to(delivery).parts
+    owner = student or '通用'
+    if (len(parts) != 2 or parts[0] == '_出卷工作稿'
+            or student is not None and parts[0] != student):
+        raise PackError('DELIVERY_PATH_INVALID',
+                        f'请使用 {delivery}/{owner}/<卷种编号_专题_日期>/，或省略输出目录')
+    if spec is not None:
+        rendering = spec.get('rendering', {})
+        template = rendering.get('template', 'practice')
+        if template == 'practice':
+            directory = header_directory(rendering.get('kind', '刷题包'),
+                                         practice_number(spec['pack_number'], rendering.get('number')),
+                                         spec['theme'], today=today)
+        elif template == 'gd-mock':
+            directory = header_directory(rendering.get('kind', '模拟卷'), rendering.get('number'),
+                                         rendering['subtitle'], today=today)
+        elif template == 'lesson':
+            lesson = rendering['spec']
+            directory = header_directory(lesson.get('kind', '教案'), lesson.get('number') or spec['pack_number'],
+                                         lesson['title'], today=today)
+    if directory is not None and output.name != directory:
+        raise PackError('DELIVERY_PATH_INVALID', f'卷目录须与卷面一致，请使用 {output.parent / directory}')
+    return output
+
+
 def publish_directory(stage, out):
+    from pack_publish import pack_guard
+
+    with pack_guard(out):
+        _publish_new(stage, out)
+
+
+def _publish_new(stage, out):
     """Windows cannot rename a directory over an existing empty directory."""
     if out.exists():
         if not out.is_dir() or out.is_symlink() or any(out.iterdir()):
@@ -114,9 +192,17 @@ def publish_directory(stage, out):
         stage.rename(out)
 
 
-def publish_lock(out, spec, version, selected, coverage, family_reuse, *, root=None):
+def publish_lock(out, spec, version, selected, coverage, family_reuse, *, db, root, today=None):
     """Publish a new directory; selected contains (group_id, query row, scope snapshot)."""
-    out = Path(out).resolve()
+    from question_qa import freeze_review, review_context
+
+    plans = {g['id']: g['filters'].get('teaching_plan') for g in spec['groups']}
+    context = review_context(db, [row['id'] for _, row, _ in selected])
+    if root is None:
+        raise PackError('SNAPSHOT_INVALID', '无法从当前数据库确定题卡目录，不能冻结试卷')
+    if root == SAMPLE_ROOT:
+        spec = dict(spec, sample=True)
+    out = check_delivery_path(out, spec['student'], spec=spec, today=today)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise PackError('OUTPUT_EXISTS', '输出目录已含文件，请为新锁指定独立目录')
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -140,16 +226,18 @@ def publish_lock(out, spec, version, selected, coverage, family_reuse, *, root=N
                     raise ValueError('题卡与发布索引不一致')
                 destination = (stage / relpath).parent
                 destination.mkdir(parents=True)
-                render_digest, assets = card_material(card, card_directory(ident, root=root), destination)
+                render_digest, assets = _card_material(card, card_directory(ident, root=root), destination)
                 (stage / relpath).write_text(canonical_json(card) + '\n', encoding='utf-8')
             except (KeyError, OSError, TypeError, ValueError) as exc:
                 raise PackError('SNAPSHOT_INVALID', f'第 {position} 题 {ident}：{exc}',
                                 position=position, question_id=ident) from exc
-            lock['ordered_items'].append(dict(
+            item = dict(
                 position=position, question_id=ident, group=group, part_id='', family_id=row['family_id'],
                 profile_snapshot=profile, scope_snapshot=scope, card_relpath=relpath,
                 card_render_digest=render_digest, asset_digests=assets,
-            ))
+            )
+            freeze_review(db, item, card, plans[group], context)
+            lock['ordered_items'].append(item)
         lock['lock_hash'] = lock_digest(lock)
         (stage / 'pack_lock.json').write_text(canonical_json(lock) + '\n', encoding='utf-8')
         publish_directory(stage, out)
@@ -198,7 +286,7 @@ def validated_snapshot(path):
             card = read_json(card_file)
             if card['id'] != ident:
                 raise ValueError('快照题卡 ID 与清单不同')
-            if card_material(card, card_file.parent) != (item['card_render_digest'], item['asset_digests']):
+            if _card_material(card, card_file.parent) != (item['card_render_digest'], item['asset_digests']):
                 raise ValueError('快照题卡或素材摘要不同')
         except (KeyError, OSError, TypeError, ValueError) as exc:
             raise PackError('SNAPSHOT_INVALID', f'第 {position} 题 {ident}：{exc}',

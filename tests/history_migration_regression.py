@@ -1,5 +1,7 @@
 """Exercise the history CLI against synthetic databases with the actual old DDL."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import date, timedelta
 import json
 from pathlib import Path
 import shutil
@@ -7,11 +9,16 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
 
-from _test_setup import ROOT
+from _test_setup import IGNORE_LOCAL, ROOT
 
-from history_migration import history_coverage
-from init_db import BANK_META, _BANK_SCHEMA
+import card_store
+import history_migration
+import init_db
+from history_migration import _complete_text_stem, backup_database, history_coverage, migrate_history
+from init_db import BANK_META, PACKS_TABLE, _BANK_SCHEMA
 
 STUDENT = '虚构甲'
 PACK = ' 0007 '
@@ -120,14 +127,185 @@ def check_text_fallback(box, source, migrate):
     # Solution images have no bearing on text-only prompt matching.
     card['solution'] = [dict(line, runs=[dict(kind='image')])]
     path.write_text(json.dumps(card), encoding='utf-8')
+    with closing(sqlite3.connect(box/'db/physics_bank.sqlite3')) as bound:
+        assert _complete_text_stem(bound, TEXT_ID, str(TEXT_PATH), '完整题面 97')
+    with patch.object(card_store, 'ROOT', box), closing(sqlite3.connect(':memory:')) as unbound:
+        assert not _complete_text_stem(unbound, TEXT_ID, str(TEXT_PATH), '完整题面 97')
+
+
+def check_paper_numbers(root):
+    source, target = root/'scores.sqlite', root/'destination.sqlite'
+
+    def adopt(db, number):
+        db.executescript(PACKS_TABLE)
+        lock = dict(student=STUDENT, pack_number=number, ordered_items=[dict(position=1, question_id='Q1')])
+        db.execute('INSERT INTO packs VALUES (?,?,?,?,?,?,?,?,?,?)',
+                   ('pack', STUDENT, number, '主题', '4d-v2', 'spec', 'lock', json.dumps(lock), '{}', USED_AT))
+
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executescript(_BANK_SCHEMA)
+        db.execute('CREATE TABLE packs(lock_json TEXT)')  # Old table without adoption keys.
+        db.executemany('INSERT INTO student_history VALUES (?,?,?,?,?)', [
+            (STUDENT, 'Q2', number, '旧记录', USED_AT) for number in ('01', '02', '03')])
+        db.executemany('INSERT INTO student_results VALUES (?,?,?,NULL,NULL,?,?,?,?)', [
+            (student, number, ident, 'wrong', '', 0, RECORDED_AT) for student, number, ident in (
+                (STUDENT, '01', 'Q1'), (STUDENT, '01', 'Q2'), ('虚构乙', '01', 'Q2'),
+                (STUDENT, '02', 'Q2'), (STUDENT, '03', 'Q2'))])
+    with closing(sqlite3.connect(target)) as db:
+        db.executescript(_BANK_SCHEMA)
+        adopt(db, '01')
+        with db:
+            for ident in ('Q1', 'Q2'):
+                question(db, ident, ident, ident)
+        def run(apply):
+            with db:
+                return migrate_history(db, database=target, root=root, source=source,
+                                       mapping=None, report=root/'score-report', apply=apply)
+
+        assert len(run(False)['unresolved']) == 2
+        with closing(sqlite3.connect(source)) as old, old:
+            old.execute('DROP TABLE packs')
+            adopt(old, '02')
+        dry = run(False)
+        assert not db.execute('SELECT 1 FROM student_results').fetchone()
+        result = run(True)
+        assert result['unresolved'] == dry['unresolved']
+        assert len(result['unresolved']) == 4
+        assert {(r['table'], r['row'].get('paper_number') or r['row'].get('pack_number'))
+                for r in result['unresolved']} == {
+                    (table, number) for table in ('student_history', 'student_results') for number in ('01', '02')}
+        assert db.execute('SELECT pack_number,question_id FROM student_history').fetchall() == [('03', 'Q2')]
+        assert {tuple(row) for row in db.execute('SELECT student,paper_number,question_id FROM student_results')} == {
+            (STUDENT, '01', 'Q1'), ('虚构乙', '01', 'Q2'), (STUDENT, '03', 'Q2')}
+        assert result['students'][STUDENT]['status'] == 'partial'
+        assert next(iter(run(False)['sources'].values()))['existing'] == 4
+
+
+def check_recovery(root):
+    check = TestCase()
+    path = root / 'db' / '待核 #1.sqlite3'
+    with patch.object(init_db, 'DB', path):
+        path.parent.mkdir(parents=True)
+        for state in ('missing', 'empty', 'other'):
+            if state == 'empty':
+                path.touch()
+            elif state == 'other':
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute('CREATE TABLE questions(id TEXT PRIMARY KEY)')
+            original = path.read_bytes() if path.exists() else None
+            for readonly in (False, True):
+                with check.assertRaises((ValueError, sqlite3.Error)):
+                    init_db.connect(readonly=readonly)
+            if state == 'other':
+                with check.assertRaises(ValueError):
+                    init_db.initialize()
+            assert (path.read_bytes() if path.exists() else None) == original
+        path.unlink()
+        init_db.initialize()
+        with closing(init_db.connect()) as db, db:
+            db.execute("INSERT INTO students(student,updated_at) VALUES ('虚构甲','首次写前')")
+
+    folder = path.parent / 'history_backups'
+    folder.mkdir()
+    for days in range(1, 34):
+        (folder / f'{path.name}.{date.today()-timedelta(days=days)}.sqlite3').touch()
+    other = folder/'other.2020-01-01.sqlite3'
+    other.touch()
+    with patch.object(history_migration, '_install_backup', wraps=history_migration._install_backup) as install:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            targets = list(pool.map(backup_database, [path] * 6))
+        assert len(set(targets)) == install.call_count == 1
+    target = targets[0]
+    assert other.exists() and len(list(folder.glob(f'{path.name}.*.sqlite3'))) == 30
+    original = target.read_bytes()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE students SET updated_at='后续变更'")
+    with patch.object(history_migration, '_valid_backup', side_effect=AssertionError('重复全库检查')):
+        backup_database(path)
+    (folder / f'.{path.name}.lock').unlink()
+    backup_database(path)  # A prior version may have left a valid snapshot without a stamp.
+    assert target.read_bytes() == original
+    wrong = root / 'other.sqlite3'
+    with closing(sqlite3.connect(wrong)) as db:
+        db.execute('CREATE TABLE unrelated(x)')
+    for damaged in (b'', b'invalid', wrong.read_bytes(), original[:len(original)//2]):
+        target.write_bytes(damaged)
+        backup_database(path)
+        with closing(sqlite3.connect(target.as_uri() + '?mode=ro', uri=True)) as saved:
+            assert saved.execute('SELECT updated_at FROM students').fetchone() == ('后续变更',)
+        assert any(p.read_bytes() == damaged for p in folder.glob(f'{target.name}.damaged-*'))
+    target.write_bytes(b'keep')
+    with patch.object(history_migration, '_valid_backup', return_value=False), check.assertRaises(ValueError):
+        backup_database(path)
+    assert target.read_bytes() == b'keep' and not list(folder.glob('*.tmp'))
+
+    legacy = path.parent / 'legacy.sqlite3'
+    with closing(sqlite3.connect(legacy)) as db:
+        db.executescript(_BANK_SCHEMA)
+    with patch.object(init_db, 'DB', legacy):
+        init_db.initialize()
+        with closing(init_db.connect(readonly=True)) as db:
+            assert not init_db.student_upgrade_needed(db, packs=True)
+    before, = folder.glob('legacy.sqlite3.*.sqlite3')
+    with closing(sqlite3.connect(before.as_uri() + '?mode=ro', uri=True)) as db:
+        assert init_db.student_upgrade_needed(db, packs=True)
+
+
+def check_name_mapping(root):
+    source = root / 'names.sqlite'
+    with closing(sqlite3.connect(source)) as old, old:
+        old.executescript(_BANK_SCHEMA)
+        old.execute("INSERT INTO student_history VALUES ('旧名','Q1','01','原卷',?)", (USED_AT,))
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.executescript(init_db.SCHEMA)
+        question(db, 'Q1', 'hash', '题干')
+        db.execute('INSERT INTO students(student,updated_at) VALUES (?,?)', (STUDENT, USED_AT))
+        db.execute("INSERT INTO student_aliases VALUES ('旧名',?)", (STUDENT,))
+        db.execute("INSERT INTO student_history VALUES ('旧名','Q1','02','另卷',?,NULL)", (USED_AT,))
+        pending, result = history_migration.plan_import(db, {'src': source}, {}, 'report.json', USED_AT)
+        assert not pending and not result['students'] and result['unresolved'][0]['student'] is None
+        mapping = {'src': {'students': {'旧名': {'target': STUDENT, 'evidence': '已核对原卷签名'}}}}
+        pending, result = history_migration.plan_import(db, {'src': source}, mapping, 'report.json', USED_AT)
+        assert not result['unresolved'] and ('student_history', (STUDENT, '01', 'Q1')) in pending
+
+
+def check_writer_lock(root):
+    # A second connection in this process is insufficient to test POSIX process locks.
+    contender = """import sqlite3,sys
+with sqlite3.connect(sys.argv[1], timeout=0) as db:
+    try:
+        db.execute('BEGIN IMMEDIATE')
+    except sqlite3.OperationalError as exc:
+        assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        print('SQLITE_BUSY')
+    else:
+        db.rollback()
+        print('acquired')
+"""
+    for journal in ('delete', 'wal'):
+        path = root / f'locks-{journal}.sqlite3'
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(_BANK_SCHEMA)
+            assert db.execute(f'PRAGMA journal_mode={journal}').fetchone()[0] == journal
+            for _ in range(2):
+                db.execute('BEGIN IMMEDIATE')
+                backup_database(path)
+                args = [sys.executable, '-B', '-c', contender, path]
+                assert subprocess.check_output(args, text=True, timeout=10).strip() == 'SQLITE_BUSY'
+                db.rollback()
+            assert subprocess.check_output(args, text=True, timeout=10).strip() == 'acquired'
 
 
 def main():
     with TemporaryDirectory(prefix='physics-history-') as directory:
+        check_recovery(Path(directory).resolve() / 'recovery')
+        check_writer_lock(Path(directory).resolve() / 'recovery')
+        check_name_mapping(Path(directory).resolve())
+        check_paper_numbers(Path(directory).resolve())
         box = Path(directory).resolve()
         for name in ('tools', 'config'):
             shutil.copytree(ROOT / name, box / name,
-                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.DS_Store'))
+                            ignore=IGNORE_LOCAL)
         target, source, second = fixture(box)
         with closing(sqlite3.connect(source)) as db:
             db.execute('PRAGMA journal_mode=WAL')
@@ -160,7 +338,10 @@ def main():
         first_id = source.as_uri()
         assert cli('show', '--student', STUDENT)['history_coverage'] == coverage() == {
             'status': 'unknown', 'unresolved_count': 0, 'report': None, 'sources': {}}
+        assert not (target.parent / 'history_backups').exists()
         cli('upsert', '--student', '虚构普通档', '--target', '80')
+        backup, = (target.parent / 'history_backups').glob('*.sqlite3')
+        stamp = backup.stat().st_mtime_ns
         cli('record', '--student', '虚构普通档', '--paper', '01', '--id', 'Q1', '--status', 'wrong')
         with closing(sqlite3.connect(target)) as db:
             db.execute('PRAGMA journal_mode=WAL')
@@ -171,7 +352,7 @@ def main():
         assert dry['sources'][first_id]['inserted'] == 98  # 97 history rows and one result
         assert dry['students'][STUDENT]['status'] == 'partial' and len(dry['unresolved']) == 3
         assert target.read_bytes() == before and not (box / 'shards').exists()
-        assert not (target.parent / 'history_backups').exists()
+        assert backup.stat().st_mtime_ns == stamp
         for path in (source, target):
             assert not list(path.parent.glob(path.name + '-*'))
 
@@ -252,10 +433,13 @@ def main():
         assert target.read_bytes() == before
 
         backup, = (target.parent / 'history_backups').glob('*.sqlite3')
+        assert backup.stat().st_mtime_ns == stamp
         with sqlite3.connect(backup.as_uri() + '?mode=ro', uri=True) as db:
             assert history_coverage(db, STUDENT)['status'] == 'unknown'
             assert db.execute('SELECT count(*) FROM student_history').fetchone()[0] == 0
-            assert db.execute('SELECT count(*) FROM student_results').fetchone()[0] == 1
+            assert db.execute('SELECT count(*) FROM student_results').fetchone()[0] == 0
+            assert not db.execute("SELECT 1 FROM students WHERE student='虚构普通档'").fetchone()
+            assert 'history_status' not in {r[1] for r in db.execute('PRAGMA table_info(students)')}
         assert (source.read_bytes(), second.read_bytes()) == source_bytes
         print('97 history + 1 result, 3 unresolved → 100 complete; second-source conflict retained; '
               'old DDL/read/record/upsert, immutable reports and daily SQLite backup: OK')

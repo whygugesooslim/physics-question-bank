@@ -12,10 +12,11 @@ from lxml import etree
 from PIL import Image, ImageOps
 
 from answer_sections import choice_key
+from card_content import block_text, has_content, has_figures, has_prompt, missing_figure_reference
 from card_store import corrected_identities, card_directory, install_revision, read_card
-from ingest_docx import (answer_fingerprint, block_text, card_identity, copy_assets, digest,
-                         embedded_choice, family_identity, has_family_version, has_figures, insert_card,
-                         materialize_family, missing_figure_reference, paragraph, record_source, write_card, xml)
+from ingest_docx import (answer_fingerprint, card_identity, copy_assets, digest, embedded_choice,
+                         family_identity, has_family_version, insert_card, materialize_family,
+                         paragraph, record_source, write_card, xml)
 from init_db import ROOT, config, connect, json_line
 from merge_profiles import validated
 from profile_rules import (PROFILE_COLUMNS, ProfileError, get_active_rubric_version,
@@ -220,17 +221,9 @@ def build_card(record, submissions, settings, base, version):
     stem = text_blocks(raw.get('stem_paragraphs'), '题干', issues)
     options = option_blocks(raw.get('options'), '选项', issues)
     parts = part_blocks(raw.get('parts'), issues)
-    valid_body = len(issues) == before_body and bool(stem)
+    valid_body = len(issues) == before_body
     answer = text_blocks(raw.get('answer_paragraphs'), '答案', issues)
     solution = text_blocks(raw.get('solution_paragraphs'), '解析', issues)
-    if not stem:
-        issues.append('题干为空')
-    if not answer:
-        issues.append('答案为空')
-    if not solution:
-        issues.append('解析为空')
-    if any(re.fullmatch(r'\s*(略|见解析|见原卷|待补|无)[。.]?\s*', block_text(b)) for b in answer+solution):
-        issues.append('答案或解析含占位内容')
 
     scans, visuals = archives(record, base, assets, issues)
     targets = {'stem': stem, 'solution': solution}
@@ -253,6 +246,13 @@ def build_card(record, submissions, settings, base, version):
             valid_body = False
 
     prompt = dict(stem=stem, options=options, parts=parts, question_type=kind, answer=answer)
+    if not has_prompt(stem, parts, options):
+        issues.append('题干、小问或选项为空或含占位内容')
+        valid_body = False
+    if not has_content(answer):
+        issues.append('答案为空或含占位内容')
+    if not has_content(solution):
+        issues.append('解析为空或含占位内容')
     if missing_figure_reference(prompt):
         issues.append('题面引用插图但未提供有效题面裁剪')
         valid_body = False

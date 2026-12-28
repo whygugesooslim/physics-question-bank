@@ -5,6 +5,7 @@ from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -17,6 +18,8 @@ import card_store
 import build_exam
 import check_pack
 import init_db
+import pack_lock
+from pdf_io import pdf_page_texts
 from pack_lock import digest, lock_digest, read_lock, validated_snapshot
 from profile_rules import V1, V2, level_v2
 
@@ -98,10 +101,70 @@ def cli(*args, code='OK'):
     return result
 
 
+def check_delivery_routes(bank, delivery, root, draft, spec, result):
+    """Check local delivery from a mounted bank, without using any live delivery path."""
+    from shutil import copytree
+
+    link = bank/'交付'
+    assert pack_lock.delivery_root(bank) == delivery
+    old = link/'_出卷工作稿'/STUDENT/'刷题包_05_20201231'
+    copytree(Path(result['output'])/'cards', old/'cards')
+    raw = Path(result['lock']).read_bytes()
+    (old/'pack_lock.json').write_bytes(raw)
+    with patch.object(sqlite3, 'connect', side_effect=AssertionError('旧锁重印不应连接主库')):
+        report = draft('--lock', old/'pack_lock.json')
+    expected = delivery/STUDENT/'刷题包05_虚构专题_20201231'
+    assert Path(report['output']) == expected
+    assert Path(report['lock']).read_bytes() == (old/'pack_lock.json').read_bytes() == raw
+    assert not (old/'layout_audit.json').exists()
+    assert report['files']['student']['pdf']['file'] == expected.name + '_学生版.pdf'
+    assert '2020' in Document(expected/report['files']['student']['docx']['file']).paragraphs[1].text
+
+    def reject():
+        error = draft('--spec', spec, success=False)
+        assert json.loads(error)['code'] == 'DELIVERY_PATH_INVALID', error
+
+    with patch.object(Path, 'home', return_value=root/'其他用户'):
+        reject()
+    copied = root/'误带配置的副本'
+    copytree(bank/'config', copied/'config')
+    (copied/'交付').symlink_to(delivery, target_is_directory=True)
+    with patch.object(build_exam, 'ROOT', copied), patch.object(pack_lock, 'ROOT', copied):
+        reject()
+        (copied/'config/delivery_local.json').unlink()
+        reject()
+        (copied/'交付').unlink()
+        assert pack_lock.delivery_root(copied) == copied/'交付'
+    local_copy = delivery.parent/bank.name
+    error = draft('--spec', spec, '--output-dir', local_copy/'误建', success=False)
+    assert json.loads(error)['code'] == 'DELIVERY_PATH_INVALID' and not local_copy.exists()
+    wrong = root/'错误目录'
+    wrong.mkdir()
+    link.unlink()
+    reject()
+    assert not link.exists()
+    link.mkdir()
+    reject()
+    link.rmdir()
+    for target in (wrong, root/'缺失目录', Path('相对目录')):
+        link.symlink_to(target, target_is_directory=True)
+        reject()
+        link.unlink()
+    assert not any(wrong.iterdir()) and not (root/'缺失目录').exists()
+    link.symlink_to(delivery, target_is_directory=True)
+    (delivery/'转向').symlink_to(wrong, target_is_directory=True)
+    error = draft('--spec', spec, '--output-dir', link/'转向'/'错卷', success=False)
+    assert json.loads(error)['code'] == 'DELIVERY_PATH_INVALID' and not any(wrong.iterdir())
+    missing = root/'未挂载'/'物理题库_v2'
+    with patch.object(build_exam, 'ROOT', missing):
+        reject()
+    assert not missing.parent.exists()
+
+
 def run(root):
     init_db.DB = root / 'bank.sqlite3'
     card_store.ROOT = root
-    with closing(init_db.connect()) as conn:
+    with closing(init_db.connect(create=True)) as conn:
         with conn:
             conn.executescript(init_db.SCHEMA)
             conn.execute(init_db.BANK_META)
@@ -255,10 +318,39 @@ def run(root):
 
         draft_spec = root/'draft.json'
         draft_spec.write_text(json.dumps(spec(wide, narrow), ensure_ascii=False), encoding='utf-8')
-        with patch.object(build_exam, 'ROOT', root):
+        bank = root/'外置盘/教学题库'
+        delivery = root/'工作区/交付'
+        bank.mkdir(parents=True)
+        delivery.mkdir(parents=True)
+        if sys.platform != 'win32':
+            (bank/'config').mkdir()
+            (bank/'config/delivery_local.json').write_text(json.dumps(
+                dict(project_root=str(bank), user_home=str(root), delivery_root=str(delivery))), encoding='utf-8')
+            (bank/'交付').symlink_to(delivery, target_is_directory=True)
+        else:
+            bank, delivery = root, root/'交付'
+        stem = f"刷题包05_虚构专题_{date.today():%Y%m%d}"
+        with (patch.object(build_exam, 'ROOT', bank), patch.object(pack_lock, 'ROOT', bank),
+              patch.object(Path, 'home', return_value=root)):
             result = draft('--spec', draft_spec)
-        one_step_dir = Path(result['output'])
-        assert one_step_dir == root/'交付/_出卷工作稿'/STUDENT/f"刷题包_05_{date.today().strftime('%Y%m%d')}"
+            one_step_dir = Path(result['output'])
+            assert one_step_dir == delivery/STUDENT/stem
+            for invalid in ('_出卷工作稿/学生/卷子', STUDENT, '其他学生/卷子', f'{STUDENT}/随意命名'):
+                error = draft('--spec', draft_spec, '--output-dir', bank/'交付'/invalid, success=False)
+                assert json.loads(error)['code'] == 'DELIVERY_PATH_INVALID'
+            assert not (one_step_dir.parent/'随意命名').exists()
+            assert Path(cli('--lock', bank/'交付'/STUDENT/stem/'pack_lock.json')['lock']) == one_step_dir/'pack_lock.json'
+            bad_dir = one_step_dir.parent/'错卷名'
+            error = draft('--lock', result['lock'], '--output-dir', bad_dir, success=False)
+            assert json.loads(error)['code'] == 'DELIVERY_PATH_INVALID' and not bad_dir.exists()
+            pending = one_step_dir.parent/'刷题包05_虚构专题_20201231'/'pack_lock.json'
+            assert build_exam.paper_date(pending, None) == date(2020, 12, 31)
+            if sys.platform != 'win32':
+                check_delivery_routes(bank, delivery, root, draft, draft_spec, result)
+        for role, label in build_exam.EXAM_EDITIONS.items():
+            for ext in ('pdf', 'docx'):
+                assert result['files'][role][ext]['file'] == f'{stem}_{label}.{ext}'
+                assert not (one_step_dir / f'{label}.{ext}').exists()
         assert result['pack_number'] == '练习05' and result['number'] == '05'
         one_step, _ = validated_snapshot(result['lock'])
         assert one_step['ordered_items'] == original['ordered_items']
@@ -273,27 +365,27 @@ def run(root):
         assert (rendered['ids'], rendered['editions'], rendered['recorded']) == (
             result['ids'], result['editions'], False)
         for edition in build_exam.EXAM_EDITIONS.values():
-            word = f'{edition}.docx'
+            word = f'{stem}_{edition}.docx'
             texts = [p.text for p in Document(one_step_dir/word).paragraphs]
             assert texts[0] == '刷题包 05'
             assert texts == [p.text for p in Document(original_dir/word).paragraphs]
             assert all(f'虚构练习 {int(ident[1:], 16)}' in texts for ident in result['ids']), texts
-            pdf = f'{edition}.pdf'
-            from pdf_io import pdf_page_texts
+            pdf = f'{stem}_{edition}.pdf'
             assert pdf_page_texts(one_step_dir/pdf) == pdf_page_texts(original_dir/pdf)
         assert {row[0] for row in conn.execute('SELECT question_id FROM student_history')} == {used, old_null}
 
         numbered = root/'numbered.json'
         numbered.write_text(json.dumps(dict(explicit, kind='诊断卷', number=7)), encoding='utf-8')
-        with patch.object(build_exam, 'ROOT', root):
+        with patch.object(build_exam, 'ROOT', root), patch.object(pack_lock, 'ROOT', root):
             display = draft('--spec', numbered)
-        assert Path(display['output']).name == f"诊断卷_07_{date.today().strftime('%Y%m%d')}"
+        assert Path(display['output']).name == f'诊断卷07_虚构专题_{date.today():%Y%m%d}'
         assert display['excluded_not_taught'] == ['P2']
         assert read_lock(display['lock'])['resolved_spec']['rendering']['number'] == 7
         for report in (display, draft('--lock', display['lock'], '--output-dir', root/'reprint')):
             assert report['number'] == 7 and report['pack_number'] == '练习05'
-            for edition in build_exam.EXAM_EDITIONS.values():
-                assert Document(Path(report['output'])/f'{edition}.docx').paragraphs[0].text == '诊断卷 07'
+            for files in report['files'].values():
+                assert files['docx']['file'].startswith('诊断卷07_虚构专题_')
+                assert Document(Path(report['output'])/files['docx']['file']).paragraphs[0].text == '诊断卷 07'
 
         failed_dir = root/'failed-draft'
         failure = draft('--spec', draft_spec, '--output-dir', failed_dir,
@@ -305,6 +397,17 @@ def run(root):
 
         def swap(value, code='SWAP_INVALID', *, base=old_path):
             return cli('--lock', base, '--swap', value, '--out', root/'new', code=code)
+
+        manifest = original_dir/'archive.json'
+        manifest.write_text(json.dumps(dict(student='虚构未登记旧生', number='旧卷01', theme='旧卷',
+                                            ids=order(original), version_source='原卷存档', rubric_version=V2,
+                                            ordered_items=original['ordered_items'])), encoding='utf-8')
+        archived = cli('--import-legacy', manifest, '--rubric-version', V2, '--out', root/'archive')
+        with patch.object(check_pack, 'connect', side_effect=AssertionError('旧档校验不应依赖题库')):
+            assert cli('--lock', archived['lock'])['lock_hash'] == archived['lock_hash']
+            failure = swap(f'1={replacement}', 'LEGACY_LOCK_READ_ONLY', base=archived['lock'])
+        assert 'build_exam.py --lock' in failure['message'] and not (root/'new').exists()
+        assert draft('--lock', archived['lock'], '--output-dir', root/'old-print')['ids'] == order(original)
 
         for ident, reason in ((outside, 'OUT_OF_SCOPE'), (a, 'DUPLICATE_QUESTION'),
                               (difficult, 'GROUP_FILTER_MISMATCH')):

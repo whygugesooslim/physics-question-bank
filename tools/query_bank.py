@@ -10,7 +10,7 @@ from collections import defaultdict
 from contextlib import closing
 from difflib import get_close_matches
 
-from init_db import DB, SAMPLE_ROOT, config, connect, used_questions
+from init_db import SAMPLE_ROOT, config, connect, used_questions
 from profile_rules import (PROFILE_COLUMNS, RATED_SQL, VERSIONS, ProfileError,
                            get_active_rubric_version, validate_whole_profile)
 
@@ -56,6 +56,8 @@ def parse_args(argv=None, ap=None):
     ap.add_argument('--type', choices=QUESTION_TYPES)
     ap.add_argument('--keyword', '--kw')
     ap.add_argument('--semantic', help='离线全文与受控词重排，所有硬过滤条件仍生效')
+    ap.add_argument('--teaching', help='用口语指定训练目标，如“出点牛二的题”，只选目标与进度均已核实的题')
+    ap.add_argument('--taught-through', help='指定教学进度，如“学到牛顿第二定律”，可单独使用')
     ap.add_argument('--skill', help='技能标签子串，与 --keyword 同用时匹配任一条件')
     ap.add_argument('--unique-family', action='store_true', help='每个题族只返回排序最靠前的合格题')
     ap.add_argument('--id', action='append')
@@ -109,6 +111,10 @@ def _validate_query_options(args):
         raise ValueError('offset 须为非负整数')
     if args.with_meta and not args.json:
         raise ValueError('--with-meta 须与 --json 一起使用')
+    for field in ('teaching', 'taught_through'):
+        value = getattr(args, field, None)
+        if value is not None and not value.strip():
+            raise ValueError(f'--{field.replace("_", "-")} 须为非空文本')
     if args.year_min is not None and args.year_max is not None and args.year_min > args.year_max:
         raise ValueError('year-min 不得大于 year-max')
     if args.role and not any(getattr(args, field) for field in TERM_FILTERS):
@@ -216,7 +222,7 @@ def allowed_topics(args, taxonomy):
 SPEC_DEFAULTS = dict(scope_mode='strict', sort='relevance', seed=None, limit=20, offset=0)
 SPEC_CHOICES = dict(scope_mode=SCOPE_MODES, sort=tuple(SORTS), role=ROLES,
                     context_role=CONTEXT_ROLES, review_status=REVIEW_STATUSES, has_images=IMAGE_OPTIONS)
-SPEC_TEXT = ('up_to', 'keyword', 'skill', 'semantic')
+SPEC_TEXT = ('up_to', 'keyword', 'skill', 'semantic', 'teaching', 'taught_through')
 SPEC_INTS = ('seed', 'limit', 'offset', 'year_min', 'year_max', *SCORE_FILTERS)
 SPEC_REPEATABLE = (*TERM_FILTERS, 'topic', 'exclude_topic', 'id', 'tag', 'pool', 'year',
                    'region', 'source_kw', 'exclude_source', 'exclude_keyword')
@@ -247,6 +253,25 @@ def _spec_value(field, value):
 
 def _has_concept_tables(conn):
     return conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='concepts'").fetchone() is not None
+
+
+def _teaching_plan(conn, args, allowed):
+    teaching = getattr(args, 'teaching', None)
+    through = getattr(args, 'taught_through', None)
+    if teaching is None and through is None:
+        return None
+    from teaching_scope import resolve_teaching
+
+    denied = []
+    if getattr(args, 'student', None) is not None:
+        from student_performance import progress_scope
+
+        progress = progress_scope(conn, args.student)
+        denied = [row['topic_code'] for row in progress.get('progress', ()) if row['status'] == 'not_taught']
+        # An empty recorded set is a scope too. Never infer a prefix across gaps.
+        if allowed is None:
+            allowed = progress['allowed_topics']
+    return resolve_teaching(conn, teaching, through, allowed_topics=allowed, not_taught=denied)
 
 
 def resolve_query_spec(raw_spec, *, rubric_version, conn):
@@ -305,6 +330,10 @@ def resolve_query_spec(raw_spec, *, rubric_version, conn):
             spec[field] = allowed_topics(argparse.Namespace(up_to=None, allowed_topic=spec[field]), taxonomy)
     for field in TERM_FILTERS:
         spec.pop(field, None)
+    plan = _teaching_plan(conn, args, allowed)
+    if plan is not None:
+        spec.update(teaching_plan=plan, scope_mode='strict')
+        allowed = plan['allowed_topics']
     return dict(spec, rubric_version=rubric_version, allowed_topics=allowed,
                 controlled_term_ids=resolve_terms(conn, args, _has_concept_tables(conn)))
 
@@ -441,11 +470,15 @@ def page_sql(args, base, params, scope, semantic=False, *, paginate=True, count_
         columns.append('p.overall_level AS sort_level')
     if sort == 'relevance':
         weights = []
-        if args.skill:
-            params.append(args.skill)
+        keyword, skill = args.keyword, args.skill
+        if keyword is None and skill is None and getattr(args, 'semantic', None) is None:
+            # A narrower teaching alias may rank a broad match, never filter it.
+            keyword = skill = (getattr(args, 'teaching_plan', None) or {}).get('alias_hint')
+        if skill:
+            params.append(skill)
             weights.append(f"WHEN {SKILL_MATCH.replace('?', f'?{len(params)}')} THEN 4")
-        if args.keyword:
-            params.append(args.keyword)
+        if keyword:
+            params.append(keyword)
             marker = f'?{len(params)}'
             weights.extend(f"WHEN instr({column}, {marker}) > 0 THEN {weight}"
                            for column, weight in zip(reversed(TEXT_FIELDS), (3, 2, 1)))
@@ -483,6 +516,12 @@ def page_sql(args, base, params, scope, semantic=False, *, paginate=True, count_
                 count(*) FILTER (WHERE scope_bucket=1) AS scope_out_of_scope,
                 count(*) FILTER (WHERE scope_bucket=2) AS scope_unverified"""
             summary_select = 'scope_eligible,scope_out_of_scope,scope_unverified, '
+            if getattr(args, 'teaching_plan', None) is not None:
+                summary_columns += """,
+                    (SELECT json_group_array(id) FROM (
+                        SELECT id FROM candidates WHERE scope_bucket=2 ORDER BY id LIMIT 5
+                    )) AS review_ids"""
+                summary_select += 'review_ids, '
     else:
         first = f"eligible AS {materialized}(SELECT {', '.join(columns + sort_columns)} {base})"
     if count_base is not None:
@@ -560,15 +599,23 @@ def query(db, args, *, semantic_meta=None, rubric_version=None):
     has_concepts = _has_concept_tables(db)
     controlled = resolve_terms(db, args, has_concepts)
     allowed = allowed_topics(args, taxonomy)
+    plan = _teaching_plan(db, args, allowed)
+    if plan is not None:
+        args = argparse.Namespace(**vars(args), teaching_plan=plan)
+        args.with_meta = args.with_meta or not args.json
+        allowed = plan['allowed_topics']
     if rubric_version is None:
         rubric_version = get_active_rubric_version(db)
-    _, used_families = used_questions(db, args.student) if args.student else ((), ())
+    _, used_families = used_questions(db, args.student) if args.student is not None else ((), ())
     return _query(db, args, rubric_version, controlled, allowed, has_concepts,
                   semantic_meta=semantic_meta, used_families=used_families)
 
 
 def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, semantic_meta=None,
            paginate=True, strict_profile=False, question_ids=None, used_families=()):
+    plan = getattr(args, 'teaching_plan', None)
+    if plan is not None:
+        args.scope_mode = 'strict'
     if allowed is not None and question_ids is None:
         # A broad scope scan revisits SQLite pages for the known links and latest sources.
         db.execute('PRAGMA cache_size=-16384')
@@ -592,8 +639,28 @@ def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, seman
         params.append(json.dumps(question_ids))
         candidates = (f'json_each(?{len(params)}) requested '
                       'CROSS JOIN questions q ON q.id=requested.value')
+    # Apply the sparse reviews before ranking, family selection and pagination.
+    # Only registered IDs matching this query need current card/asset verification.
+    if not args.all_status and db.execute("SELECT 1 FROM sqlite_schema WHERE name='question_qa'").fetchone():
+        from question_qa import check_questions
+
+        registered = db.execute(f"""SELECT q.id FROM {candidates} {PROFILE_JOIN}{scope_join}{where}
+                                   AND q.id IN (SELECT question_id FROM question_qa)""", params)
+        decisions = check_questions(db, [r[0] for r in registered], allowed_topics=allowed, teaching_plan=plan)
+        blocked = sorted(i for i, result in decisions.items() if result['bucket'])
+        if blocked:
+            params.append(json.dumps(blocked))
+            where += f' AND q.id NOT IN (SELECT value FROM json_each(?{len(params)}))'
+            if semantic_meta is not None and (args.with_meta or not args.json):
+                examples = blocked if question_ids is not None else blocked[:5]
+                semantic_meta['question_qa'] = dict(
+                    excluded=len(blocked), examples=[dict(question_id=i, **decisions[i]) for i in examples])
     base = f'FROM {candidates} {PROFILE_JOIN}{scope_join}{where}'
     scope = scope_bucket(params, allowed, has_concepts) if allowed is not None else None
+    if plan is not None:
+        from teaching_scope import teaching_bucket
+
+        scope = teaching_bucket(db, params, scope, plan)
     salt = b'bank-order:'
     if args.sort == 'random':
         seed = args.seed if args.seed is not None else random.getrandbits(64)
@@ -636,6 +703,7 @@ def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, seman
     rows = []
     total = None
     summary = None
+    review_ids = None
     semantic_matches = None
     if results is None:
         results = fetch(base, params)
@@ -646,6 +714,8 @@ def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, seman
             semantic_matches = row.pop('semantic_matches')
         if scope and args.with_meta:
             summary = {key: row.pop('scope_'+key) for key in ('eligible', 'out_of_scope', 'unverified')}
+            if plan is not None:
+                review_ids = row.pop('review_ids')
         if row['id'] is not None:
             rows.append(row)
     if args.json:
@@ -653,6 +723,17 @@ def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, seman
                      source_match=matching_source(args))
     if semantic_meta is not None and semantic_matches is not None:
         semantic_meta['semantic_matches'] = semantic_matches
+    if semantic_meta is not None and review_ids is not None:
+        from teaching_scope import explain_questions
+
+        ids = json.loads(review_ids)
+        reasons = explain_questions(db, plan, ids) if ids else {}
+        fields = ('summary', 'targets', 'target_topics', 'allowed_topics', 'limits',
+                  'inferred', 'conflicts', 'unresolved', 'alias_hint')
+        teaching = {key: plan[key] for key in fields if key in plan}
+        teaching.update(review_count=summary['unverified'],
+                        review_examples=[dict(id=i, reason=reasons[i]['reason']) for i in ids])
+        semantic_meta['teaching'] = teaching
     return total, rows, summary
 
 
@@ -660,12 +741,12 @@ def _select_spec(conn, spec, *, paginate, choose_family_representative, question
     args = argparse.Namespace(**dict.fromkeys(SPEC_FIELDS))
     vars(args).update(spec, type=None, level=spec.get('levels'), json=True, with_meta=True,
                       part='', all_status=False, student=None, unique_family=choose_family_representative)
-    semantic_meta = {}
+    meta = {}
     total, items, summary = _query(
         conn, args, spec['rubric_version'], spec['controlled_term_ids'], spec['allowed_topics'],
-        _has_concept_tables(conn), semantic_meta=semantic_meta, paginate=paginate,
+        _has_concept_tables(conn), semantic_meta=meta, paginate=paginate,
         strict_profile=True, question_ids=question_ids)
-    result = dict(items=items, total=total, scope_summary=summary, **semantic_meta)
+    result = dict(items=items, total=total, scope_summary=summary, **meta)
     if paginate:
         result.update(offset=args.offset, limit=args.limit)
     return result
@@ -698,33 +779,50 @@ def check_selected_questions(conn, spec, question_ids):
     result = _select_spec(conn, spec, paginate=False, choose_family_representative=False,
                           question_ids=ids)
     found = {item['id']: item for item in result['items']}
-    return dict(items=[found[ident] for ident in ids if ident in found],
-                missing=[ident for ident in ids if ident not in found])
+    checked = dict(items=[found[ident] for ident in ids if ident in found],
+                   missing=[ident for ident in ids if ident not in found])
+    if 'question_qa' in result:
+        checked['question_qa'] = result['question_qa']
+    return checked
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sample', action='store_true', help='只读内置高考真题库，不使用本地学情')
     args = parse_args(ap=parser)
-    if args.sample and args.student:
+    if args.sample and args.student is not None:
         parser.error('--sample 不能读取学生历史，请去掉 --student')
-    if not args.sample and not DB.is_file():
-        parser.error('未找到根目录题库。加 --sample 体验高考真题，或按 README 安装完整数据包。')
-    semantic_meta = {} if args.semantic is not None else None
+    meta = {}
     with closing(connect(readonly=True, root=SAMPLE_ROOT if args.sample else None)) as db:
         db.execute('BEGIN')
         try:
-            total, rows, summary = query(db, args, semantic_meta=semantic_meta)
+            total, rows, summary = query(db, args, semantic_meta=meta)
         except ValueError as exc:
             parser.error(str(exc))
     if args.json:
         payload = dict(total=total, offset=args.offset, limit=args.limit, items=rows) if args.with_meta else rows
         if summary is not None:
             payload['scope_summary'] = summary
-        if semantic_meta:
-            payload.update(semantic_meta)
+        if meta:
+            payload.update(meta)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
+    count_line = f'共命中 {total} 题，当前返回 {len(rows)} 题（offset={args.offset}）'
+    if 'question_qa' in meta:
+        print(f"另有 {meta['question_qa']['excluded']} 题未通过题目核查，未计入。")
+    if 'teaching' in meta:
+        print(count_line)
+        teaching = meta['teaching']
+        print(teaching['summary'])
+        names = {row['code']: row['name'] for row in config()['topics']}
+        if teaching['allowed_topics']:
+            print('允许范围为' + '、'.join(names[t] for t in teaching['allowed_topics']))
+        for conflict in teaching['conflicts']:
+            print(conflict)
+        if teaching.get('unresolved'):
+            print('请先确认训练目标和已授范围。')
+        if teaching['review_count']:
+            print(f"另有 {teaching['review_count']} 题待复核，未计入，可按需核查。")
     for r in rows:
         print(f"{r['id']}  {r['topic_code']} {r['topic_name']} · {r['question_type']} · {r['status']}")
         print('  '+r['stem_text'][:120].replace('\n',' '))
@@ -732,7 +830,8 @@ def main():
             print(f"  {r['rubric_version']} · 提取 {r['info']} / 破题 {r['insight']} / 整合 {r['integration']}"
                   f" / 执行 {r['execution']}（推理 {r['reasoning_load']}，数学 {r['math_load']}）")
             print(f"  事实 {r['facts']}\n  破题 {r['key_move']}\n  提示后 {r['after_hint']}")
-    print(f'共命中 {total} 题，当前返回 {len(rows)} 题（offset={args.offset}）')
+    if 'teaching' not in meta:
+        print(count_line)
 
 
 if __name__ == '__main__':

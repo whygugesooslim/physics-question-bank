@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 import docx
 from pdf_io import pdf_audit_pages, pdf_versions
 
-from ingest_docx import figures, missing_figure_reference, prompt_blocks
+from card_content import figures, missing_figure_reference, prompt_blocks
 from layout import layout_digest
 from pack_lock import PackError, read_json
 
@@ -216,7 +216,7 @@ def write_layout_audit(directory, lock, editions, emitted, *, rendering=None, to
                     checks[kind] = dict(headings=[number for number, _ in headings],
                                         images_by_question=word_images)
                 else:
-                    checks[kind] = _inspect_pdf(raw, edition, headings, word_images,
+                    checks[kind] = _inspect_pdf(raw, edition.rsplit('_', 1)[-1], headings, word_images,
                                                 role == 'student', hard, warn)
             except Exception as exc:
                 # DOCX/PDF parsers can raise several library-specific format exceptions.
@@ -231,6 +231,66 @@ def write_layout_audit(directory, lock, editions, emitted, *, rendering=None, to
     finally:
         temp.unlink(missing_ok=True)
     return audit
+
+
+def archive_previous(directory, stem, names, lock, work):
+    """Keep at most one prior edition. Nothing here implies that a draft was adopted."""
+    from zipfile import BadZipFile, ZipFile
+
+    audit = directory / AUDIT_NAME
+    saved = {name for name in names if (directory / name).exists()}
+    if any((directory / name).is_symlink() for name in (*names, AUDIT_NAME)):
+        raise PackError('OUTPUT_EXISTS', '卷子或审计是符号链接，不能覆盖')
+    if audit.exists():
+        # Old layout digests and renamed files do not invalidate historical originals.
+        # Only move additional names when their recorded bytes still match this pack.
+        try:
+            prior = read_json(audit)
+            if not saved and prior.get('hard_failures'):
+                return None  # A first failed conversion has diagnostics but no edition.
+            _edition_names(prior['editions'])
+            if prior['lock_hash'] == lock['lock_hash']:
+                for role in ROLES:
+                    for ext in FORMATS:
+                        name = f"{prior['editions'][role]}.{ext}"
+                        entry = prior['artifacts'][role][ext]
+                        path = directory / name
+                        if (name not in names and entry['file'] == name and not path.is_symlink()
+                                and path.is_file() and sha256(path.read_bytes()).hexdigest() == entry['sha256']):
+                            saved.add(name)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+        saved.add(AUDIT_NAME)
+    if not saved or all((work / name).is_file() and (work / name).read_bytes() == (directory / name).read_bytes()
+                        for name in saved):
+        return None
+
+    previous = directory / f'{stem}_上一版.zip'
+
+    def marker(archive):
+        entries = [(i.filename, i.file_size, i.CRC) for i in archive.infolist()]
+        return ('pack-previous-v1:' + lock['lock_hash'] + ':' +
+                sha256(json.dumps(entries).encode()).hexdigest()).encode()
+
+    if previous.is_symlink():
+        raise PackError('OUTPUT_EXISTS', f'{previous.name} 是符号链接')
+    if previous.exists():
+        try:
+            with ZipFile(previous) as archive:
+                if archive.comment != marker(archive) or archive.testzip() is not None:
+                    raise BadZipFile
+        except BadZipFile as exc:
+            raise PackError('OUTPUT_EXISTS', f'请先移开同名文件或已修改的备份 {previous.name}') from exc
+    with ZipFile(previous, 'w') as archive:
+        for name in sorted(saved):
+            archive.write(_file(directory, name), name)
+        archive.comment = marker(archive)
+    with ZipFile(previous) as archive:
+        if archive.testzip() is not None:
+            raise PackError('ARCHIVE_INVALID', '上一版存档校验失败')
+    for name in saved - set(names) - {AUDIT_NAME}:
+        (directory / name).unlink()
+    return previous.name
 
 
 def verify_layout_audit(directory, lock):

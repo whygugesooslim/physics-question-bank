@@ -18,7 +18,9 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from history_migration import backup_database, known_student, nonblank
+from history_migration import backup_database, nonblank
+from paper_identity import adopted_questions, question_position, reserved_number, whole_questions
+from student_identity import StudentError, known_student
 
 VERSION = 1
 KEYS = {
@@ -88,33 +90,52 @@ def _json_object(value):
     return data
 
 
-def _references(rows):
+def _references(rows, *, importing=None):
+    """Always preserve legacy evidence. Enforce paper ownership for newly imported facts."""
     questions = {row['question_id'] for table in ('student_history', 'student_results') for row in rows[table]}
-    packs = {}
+    packs, papers, linked = {}, {}, {}
     for row in rows['packs']:
         lock = _json_object(row['lock_json'])
         if any(lock.get(key) != row[key] for key in
                ('pack_id', 'student', 'pack_number', 'theme', 'rubric_version', 'spec_hash', 'lock_hash')):
             raise ValueError(f"采用清单与 lock_json 不一致：{row['pack_id']}")
-        items = lock['ordered_items']
-        ids = [item['question_id'] for item in items]
-        if not ids or len(set(ids)) != len(ids) or any(
-                item['position'] != n for n, item in enumerate(items, 1)):
-            raise ValueError(f"采用清单题序无效：{row['pack_id']}")
-        packs[row['pack_id']] = row['pack_number'], set(ids)
+        number, pack = row['pack_number'], row['pack_id']
+        if not nonblank(number) or number in papers:
+            raise ValueError(f'采用清单包号无效或重复：{number}')
+        ids = whole_questions(lock)
+        packs[pack] = number
+        papers[number] = ids
+        linked[pack] = set()
         questions.update(ids)
     for row in rows['student_history']:
         pack = row['pack_id']
-        if pack is not None and (pack not in packs or row['pack_number'] != packs[pack][0]
-                                 or row['question_id'] not in packs[pack][1]):
+        if pack is None:
+            continue
+        if (pack not in packs or row['pack_number'] != packs[pack]
+                or row['question_id'] not in papers[packs[pack]]):
             raise ValueError(f'用题历史与采用清单不符：{pack}')
+        linked[pack].add(row['question_id'])
+    if importing is not None:
+        touched = {row['pack_id'] for row in importing['packs']}
+        touched.update(row['pack_id'] for row in importing['student_history'] if row['pack_id'] is not None)
+        for pack in touched:
+            number = packs[pack]
+            expected = set(papers[number])
+            if linked[pack] != expected:
+                raise ValueError(f'用题历史与采用清单整题集合不符，包 {number} 缺少 {sorted(expected - linked[pack])}')
+        for row in importing['student_history']:
+            if row['pack_id'] is None and row['pack_number'] in papers:
+                raise ValueError(f"旧用题历史与已采用包同号：{row['pack_number']}")
+        for row in importing['student_results']:
+            number = row['paper_number']
+            question_position(papers.get(number), number, row['question_id'])
     for row in rows['student_events']:
         if row['structured_json'] is None:
             continue
         data = _json_object(row['structured_json'])
         if row['kind'] == 'adopt':
-            pack = packs.get(data.get('pack_id'))
-            if (pack is None or data.get('pack_number', pack[0]) != pack[0]
+            number = packs.get(data.get('pack_id'))
+            if (number is None or data.get('pack_number', number) != number
                     or data.get('student', row['student']) != row['student']):
                 raise ValueError(f"采用事件与对应清单不符：{row['event_id']}")
 
@@ -230,7 +251,7 @@ def export_student(db, student, *, root):
     db.execute('SAVEPOINT export_student')
     try:
         schema = _schema(db)
-        canonical = known_student(db, student, schema)
+        canonical = known_student(db, student, schema, include_history=False)
         if canonical is None:
             raise ValueError(f'找不到规范学生或已登记别名：{student}')
         rows = {table: _row_dicts(db, f'SELECT * FROM {table} WHERE student=? ORDER BY {",".join(keys)}',
@@ -333,7 +354,11 @@ def import_student(db, payload, *, database, root, backup_created=False):
     for name in names:
         if not nonblank(name) or name != name.strip():
             raise ValueError(f'学生别名须为非空规范文本：{name!r}')
-        owner = known_student(db, name, schema)
+        try:
+            owner = known_student(db, name, schema)
+        except StudentError as exc:
+            conflict('student_aliases', {'alias': name}, {'student': dict(existing=str(exc), incoming=student)})
+            continue
         if owner is not None and owner != student:
             conflict('student_aliases', {'alias': name}, {'student': dict(existing=owner, incoming=student)})
 
@@ -361,6 +386,27 @@ def import_student(db, payload, *, database, root, backup_created=False):
                            for field, value in row.items() if existing[field] != value}
             if differences:
                 conflict(table, key, differences)
+
+    # Check new facts in the source and across snapshots. Do not reclassify old target facts.
+    if pending['packs'] or pending['student_history'] or pending['student_results']:
+        _references(rows, importing=pending)
+    for row in pending['packs']:
+        number = row['pack_number']
+        owner = reserved_number(db, student, number)
+        if owner:
+            conflict('packs', dict(student=student, pack_number=number),
+                     {'pack_number': dict(existing=owner, incoming=number)})
+    for row in pending['student_history']:
+        if row['pack_id'] is None and adopted_questions(db, student, row['pack_number']) is not None:
+            conflict('student_history', {k: row[k] for k in KEYS['student_history']},
+                     {'pack_number': dict(existing='已采用包', incoming=row['pack_number'])})
+    for row in pending['student_results']:
+        number = row['paper_number']
+        try:
+            question_position(adopted_questions(db, student, number), number, row['question_id'])
+        except ValueError as exc:
+            conflict('student_results', {k: row[k] for k in KEYS['student_results']},
+                     {'question_id': dict(existing=str(exc), incoming=row['question_id'])})
     if result['conflicts']:
         return dict(result, status='conflict')
     if not any(pending.values()):

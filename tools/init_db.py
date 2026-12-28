@@ -2,7 +2,7 @@
 import json
 import os
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import shutil
 import sqlite3
 import sys
@@ -15,8 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SAMPLE_ROOT = ROOT / 'examples' / 'gaokao_sample'
 DB = ROOT / 'db/physics_bank.sqlite3'
 PDF_CONFIG = ROOT / 'config/pdf_sources.json'
-if not PDF_CONFIG.exists():
-    PDF_CONFIG = ROOT / 'config/pdf_sources.example.json'
 FONTS = ROOT / 'vendor/fonts'
 
 
@@ -216,6 +214,21 @@ def ensure_student_schema(db):
             db.execute(f'ALTER TABLE student_results ADD COLUMN {definition}')
 
 
+def student_upgrade_needed(db, *, packs=False):
+    """Detect legacy DDL before taking a recovery point or modifying the bank."""
+    required = {'students', 'student_results', 'student_aliases', 'student_events', 'student_progress'}
+    if packs:
+        required.update(('packs', 'student_history'))
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if not required <= tables:
+        return True
+    for table, definitions in (('students', HISTORY_COLUMNS), ('student_results', RESULT_EVENT_COLUMNS)):
+        columns = {r[1] for r in db.execute(f'PRAGMA table_info({table})')}
+        if any(d.split()[0] not in columns for d in definitions):
+            return True
+    return packs and 'pack_id' not in {r[1] for r in db.execute('PRAGMA table_info(student_history)')}
+
+
 def history_coverage(db, student):
     """Read coverage without upgrading old databases or creating student rows."""
     try:
@@ -236,19 +249,18 @@ def history_coverage(db, student):
 
 def used_questions(db, student):
     """Return known assignment and result IDs and their current families."""
+    if student is None:
+        return set(), set()
+    from student_identity import resolve_existing_student
+    owner = resolve_existing_student(db, student)
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
     fact_tables = [table for table in ('student_history', 'student_results') if table in tables]
     if not fact_tables:
         return set(), set()
-    alias = (db.execute('SELECT student FROM student_aliases WHERE alias=?', (student,)).fetchone()
-             if 'student_aliases' in tables else None)
-    names = (student,) if alias is None else (student, alias[0])
-    marks = ','.join('?' for _ in names)
-    union = ' UNION '.join(f'SELECT question_id FROM {table} WHERE student IN ({marks})'
-                           for table in fact_tables)
+    union = ' UNION '.join(f'SELECT question_id FROM {table} WHERE student=?' for table in fact_tables)
     rows = db.execute(f'''WITH used AS ({union})
         SELECT used.question_id, q.family_id FROM used LEFT JOIN questions q ON q.id=used.question_id
-    ''', names * len(fact_tables)).fetchall()
+    ''', (owner,) * len(fact_tables)).fetchall()
     return {row[0] for row in rows}, {row[1] for row in rows if row[1] is not None}
 
 
@@ -424,21 +436,56 @@ def ensure_concept_tables(db):
         db.execute('RELEASE concept_tables')
 
 
-def bank_root(db):
-    """Resolve card paths from the open bank, including during sample extraction."""
-    path = Path(db.execute('PRAGMA database_list').fetchone()[2])
-    return path.parent.parent if path.parent.name == 'db' else None
+def main_db_path(db):
+    """Read the actual main file from a connection or a query cursor."""
+    filename = next((row[2] for row in db.execute('PRAGMA database_list') if row[1] == 'main'), None)
+    return Path(filename).resolve() if filename else None
 
 
-def connect(*, readonly=False, root=None):
+def bank_root(db, *, flat_root=None):
+    """Only a known layout can supply external cards for this connection."""
+    path = main_db_path(db)
+    if path is None:
+        return None
+    if path.parent.name == 'db':
+        return path.parent.parent
+    # A flat layout must agree with both explicitly configured locations.
+    if flat_root is not None and path == DB.resolve() and path.parent == flat_root.resolve():
+        return path.parent
+    return None
+
+
+def require_bank(db):
+    """Recognize the question index shared by legacy and current banks, before any DDL."""
+    columns = {r[1]: r[5] for r in db.execute('PRAGMA main.table_info(questions)')}
+    if (columns.get('id') != 1 or not {'family_id', 'content_hash', 'topic_code', 'question_type',
+                                      'card_relpath', 'status'} <= columns.keys()):
+        raise ValueError('主库为空或缺少物理题库核心结构，请核实数据库路径或从备份恢复')
+
+
+def connect(*, readonly=False, create=False, root=None):
+    """Only explicit initialization may create a database or open an empty file."""
+    if readonly and create:
+        raise ValueError('只读连接不能建库')
     if root is not None and not readonly:
         raise ValueError('独立题库仅支持只读连接')
-    path = DB if root is None else root / 'db' / DB.name
-    target = path.as_uri() + '?mode=ro' if readonly else path
-    conn = sqlite3.connect(target, uri=readonly)
-    conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA busy_timeout=120000')
-    conn.execute('PRAGMA foreign_keys=ON')
+    path = DB if root is None else Path(root).absolute() / 'db/physics_bank.sqlite3'
+    if root is not None and path.resolve() != path:
+        raise ValueError('独立题库不能使用重定向路径')
+    if not create and not path.is_file():
+        label = '主库' if root is None else '独立题库'
+        raise sqlite3.OperationalError(f'{label}不存在，请核实数据库路径：{path}')
+    mode = 'rwc' if create else 'ro' if readonly else 'rw'
+    conn = sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA busy_timeout=120000')
+        conn.execute('PRAGMA foreign_keys=ON')
+        if not create or conn.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone():
+            require_bank(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -570,13 +617,16 @@ def initialize():
     from card_store import atomic_json, provenance, read_card
 
     DB.parent.mkdir(parents=True, exist_ok=True)
-    with connect() as connection:
+    with closing(connect(create=True)) as connection, connection:
         fresh = connection.execute("""
             SELECT 1 FROM sqlite_schema WHERE type='table'
             AND name IN ('questions','question_parts','question_sources','question_profiles',
                          'student_history','students','student_results','concepts','question_concepts',
                          'question_concept_scopes','question_concept_rejections') LIMIT 1
         """).fetchone() is None
+        if not fresh and student_upgrade_needed(connection, packs=True):
+            from history_migration import backup_database
+            backup_database(DB)
         connection.execute(QUESTIONS)
         migrate_questions(connection)
         connection.executescript(SCHEMA if fresh else _BANK_SCHEMA + CONCEPT_SCHEMA)
@@ -605,11 +655,13 @@ if __name__ == '__main__':
     if args.student_tables_only or args.migrate_profiles_only:
         if not DB.is_file():
             parser.error('主库不存在')
-        with connect() as connection:
+        with closing(connect()) as connection, connection:
             if args.migrate_profiles_only:
                 migrate_profile_schema(connection)
-            else:
+            elif student_upgrade_needed(connection):
+                from history_migration import backup_database
                 connection.execute('BEGIN IMMEDIATE')
+                backup_database(DB)
                 ensure_student_schema(connection)
     else:
         initialize()

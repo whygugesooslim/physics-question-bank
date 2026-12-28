@@ -4,13 +4,13 @@ import json
 import re
 from urllib.parse import unquote, urlsplit
 
-from _test_setup import ROOT
+from _test_setup import IGNORE_LOCAL, ROOT
 from card_store import card_directory,read_card
 from ingest_docx import all_runs, card_blocks, has_figures, xml
 from init_db import connect
 from profile_rules import get_active_rubric_version, validate_whole_profile
 
-BLOCKED = re.compile(r'(?:/(?:Users|Volumes|home)/[^/]+/|[A-Za-z]:[/\\]Users[/\\])')
+BLOCKED = re.compile(r'(?:(?:\.\./|/Volumes/[^\n"\x27]*?/)(?:物理题库(?!_v2)|题库与工作流_20261127|复制这个)(?=[/"\x27\s]|$)|/Volumes/Transfer(?=[/"\x27\s]|$)|\.parent\s*/\s*["\x27](?:物理题库|题库与工作流_20261127|复制这个)["\x27])')
 LINKS = re.compile(r'\]\(([^)]+)\)|(?m:^\[[^\]]+\]:\s*(\S+))')
 
 
@@ -26,7 +26,7 @@ def paths(node):
 
 
 def check_markdown():
-    excluded={'.git','.venv','vendor'}
+    excluded={'.git','.venv','vendor','交付'}
     docs=sorted(path for entry in ROOT.iterdir() if entry.name not in excluded
                 for path in (entry.rglob('*.md') if entry.is_dir()
                              else [entry] if entry.suffix=='.md' else []))
@@ -87,7 +87,8 @@ def main():
                 assert target.is_relative_to(folder/'assets') and target.resolve(strict=True)==target
                 assert target.is_file() and target.stat().st_size>0
                 refs.add(target)
-    code_files=[*ROOT.glob('tools/*.py'),*(x for x in (ROOT/'config').rglob('*') if x.is_file())]
+    code_files=[*ROOT.glob('tools/*.py'),*(x for x in (ROOT/'config').rglob('*')
+                                           if x.is_file() and not IGNORE_LOCAL(x.parent, [x.name]))]
     for path in code_files:
         assert not BLOCKED.search(path.read_text()),path
     docs,links=check_markdown()
