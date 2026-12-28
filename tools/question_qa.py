@@ -111,7 +111,10 @@ def _validate(record, card, topics, terms, *, previous=()):
     checks = record.get('checks')
     if set(record) != FIELDS or not substantive(record.get('reviewer')) or not isinstance(checks, dict):
         raise ValueError(f'{ident} 缺少审定人、核查内容或字段不符')
-    units = set(_units(card))
+    # On a changed card the original labels are preserved only to block use pending re-review.
+    if card is None and ('common' not in checks or len(checks) < 2 or not all(checks)):
+        raise ValueError(f'{ident} 原审定缺少核查单元')
+    units = set(_units(card)) if card is not None else set(checks)
     missing = (units | set(previous)) - checks.keys()
     if missing:
         raise ValueError(f'{ident} 漏核：{"、".join(sorted(missing))}')
@@ -170,14 +173,29 @@ def apply_reviews(db, rows):
     """Validate the full batch before writing. The caller commits or rolls back the transaction."""
     if not db.in_transaction:
         db.execute('BEGIN IMMEDIATE')
-    changes = _prepare(db, list(rows))
+    return _write_reviews(db, _prepare(db, list(rows)))
+
+
+def _write_reviews(db, changes, *, insert_only=False):
+    if not db.in_transaction:
+        raise ValueError('写入审题记录需要调用方事务')
     if changes:
+        from history_migration import backup_database
+        from init_db import main_db_path
+
+        # Use the caller's database, after full validation and before any DDL.
+        database = main_db_path(db)
+        if database is not None:
+            backup_database(database)
         db.execute('SAVEPOINT question_qa_batch')
         try:
             db.execute(TABLE)
-            db.executemany("""INSERT INTO question_qa(question_id,review_hash,review_json) VALUES (?,?,?)
-                              ON CONFLICT(question_id) DO UPDATE SET
-                              review_hash=excluded.review_hash,review_json=excluded.review_json""", changes)
+            sql = 'INSERT INTO question_qa(question_id,review_hash,review_json) VALUES (?,?,?)'
+            if not insert_only:
+                sql += """ ON CONFLICT(question_id) DO UPDATE SET
+                           review_hash=excluded.review_hash,review_json=excluded.review_json"""
+            if db.executemany(sql, changes).rowcount != len(changes):
+                raise ValueError('审题写入数量不符，已中止')
         except BaseException:
             db.execute('ROLLBACK TO question_qa_batch')
             raise
@@ -294,38 +312,43 @@ def _assess(db, card, key, context, allowed, plan, *, hints=False):
     # Add per-unit requirements. Existing whole-question scope and teaching gates
     # have independent vetoes. These records never promote a term to primary.
     limits = plan['limits'] if plan else {}
+    blocked = set(plan['blocked']) if plan else set()
     if plan:
         allowed = set(plan['allowed_topics']) if allowed is None else set(allowed) & set(plan['allowed_topics'])
-    links = dict(_links(db, card['id'])) if limits else {}
-    positions = curriculum.position
+    verified = {}
+    if limits:
+        for term, units in _links(db, card['id']):
+            topic, status = curriculum.knowledge(term, allowed, limits, blocked)
+            if status == 'evidence':
+                for unit in units:
+                    verified.setdefault(unit, set()).add(term)
     required = set()
     uncertain = None
     for unit, check in checks.items():
         topics = set(check['required_topics'])
-        verified = {positions[t][0] for t, units in links.items() if t in positions and
-                    (unit in units or (unit == 'common' and 'whole' in units))}
+        # A whole-card label cannot prove an independent subquestion's stage.
+        evidence = set(verified.get(unit, ()))
+        needs_projectile = False
+        if unit == 'common':
+            evidence.update(verified.get('whole', ()))
         for term in check['required_terms']:
-            _, dimension, topic = curriculum.terms[term]
-            if plan and term in plan['blocked']:
-                return _problem('OUT_OF_SCOPE', unit, f'核定的必需知识 {term} 已被排除', bucket=1)
-            if term in positions:
-                topic, step = positions[term]
+            topic, status = curriculum.knowledge(term, allowed, limits, blocked)
+            if status == 'blocked':
+                return _problem('OUT_OF_SCOPE', unit, f'必需知识 {term} 已排除或超出当前进度', bucket=1)
+            if topic:
                 topics.add(topic)
-                if topic in limits and step > limits[topic]:
-                    return _problem('OUT_OF_SCOPE', unit, f'{term} 超出当前教学阶段', bucket=1)
-                verified.add(topic)
-            elif dimension == 'concept':
-                topics.add(topic)
-                if topic in limits:
-                    # A shared range formula cannot establish an early projectile stage.
-                    first = positions.get('M.horizontal_projectile')
-                    if term == 'P4.projectile_range' and first and limits[topic] < first[1]:
-                        uncertain = _problem('SCOPE_UNVERIFIED', unit, '涉及抛体水平射程，尚未学到抛体运动，需复核')
-                    elif term not in links:
-                        uncertain = _problem('SCOPE_UNVERIFIED', unit, f'{term} 缺少核定的细分进度依据')
+            if status == 'evidence':
+                evidence.add(term)
+            if status == 'shared':
+                needs_projectile = True
+            if status == 'review':
+                uncertain = _problem('SCOPE_UNVERIFIED', unit, f'{term} 缺少核定的细分进度依据')
         if allowed is not None and (extra := topics.difference(allowed)):
             return _problem('OUT_OF_SCOPE', unit, '本项还需要未授板块 ' + '、'.join(sorted(extra)), bucket=1)
-        if not uncertain and (missing := topics.intersection(limits) - verified):
+        if needs_projectile and evidence.isdisjoint(curriculum.projectile_terms):
+            uncertain = _problem('SCOPE_UNVERIFIED', unit, '射程缺少对应抛体阶段的核定依据')
+        proven = {curriculum.position[term][0] for term in evidence}
+        if not uncertain and (missing := topics.intersection(limits) - proven):
             uncertain = _problem('SCOPE_UNVERIFIED', unit, '缺少细分进度依据：' + '、'.join(sorted(missing)))
         required.update(topics)
     if uncertain:
@@ -399,12 +422,22 @@ def main(argv=None):
     check = commands.add_parser('check')
     check.add_argument('--file', type=Path, required=True)
     check.add_argument('--apply', action='store_true', help='写入已完整复核的记录，默认仅校验')
+    backup = commands.add_parser('backup', help='单独备份全库已登记的审题记录')
+    backup.add_argument('--out', type=Path, required=True)
+    restore = commands.add_parser('restore', help='从审题备份或 SQLite 恢复点核对、补回审题记录')
+    restore.add_argument('--file', type=Path, required=True)
+    restore.add_argument('--apply', action='store_true', help='无冲突才补入缺失记录，默认仅预检')
     args = parser.parse_args(argv)
-    write = args.command == 'check' and args.apply
+    write = args.command in ('check', 'restore') and args.apply
     try:
         with closing(connect(readonly=not write)) as db, db:
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
-            if args.command == 'export':
+            if args.command in ('backup', 'restore'):
+                from question_qa_backup import backup_reviews, restore_reviews
+
+                result = (backup_reviews(db, args.out) if args.command == 'backup'
+                          else restore_reviews(db, args.file, apply=write))
+            elif args.command == 'export':
                 if len(set(args.ids)) != len(args.ids):
                     raise ValueError('导出题号重复')
                 rows = [review_template(db, ident) for ident in args.ids]
@@ -420,7 +453,7 @@ def main(argv=None):
                 changes = apply_reviews(db, rows) if write else len(_prepare(db, rows))
                 result = dict(count=len(rows), changes=changes, applied=write)
         print(canonical_json(result))
-        return 0
+        return 2 if result.get('conflicts') else 0
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
         print(canonical_json(dict(code='QUESTION_QA_INVALID', message=str(exc))))
         return 1

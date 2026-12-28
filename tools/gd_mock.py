@@ -14,7 +14,7 @@ PAPER_TOTAL = '页，15 小题，满分 100 分。考试用时 75 分钟。'
 DEFAULT_POINTS = (7, 9, 10, 13, 15)
 DEFAULT_SPACES = (3, 3.5, 4.5, 5, 6)
 NON_CHOICE = {'实验', '计算', '填空'}
-SCOPE_FIELDS = {'allowed_topics', 'up_to', 'scope_mode', 'history_policy'}
+SCOPE_FIELDS = {'allowed_topics', 'up_to', 'scope_mode', 'history_policy', 'teaching_scope'}
 
 
 def load_spec(path, *, student=None, pack_number=None, scope=None):

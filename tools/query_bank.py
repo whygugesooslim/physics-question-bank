@@ -10,7 +10,7 @@ from collections import defaultdict
 from contextlib import closing
 from difflib import get_close_matches
 
-from init_db import SAMPLE_ROOT, config, connect, used_questions
+from init_db import ROOT, SAMPLE_ROOT, config, connect, used_questions
 from profile_rules import (PROFILE_COLUMNS, RATED_SQL, VERSIONS, ProfileError,
                            get_active_rubric_version, validate_whole_profile)
 
@@ -50,6 +50,30 @@ def level_range(value):
     raise argparse.ArgumentTypeError('等级须为 L1–L5 或升序区间（如 L2-L4）')
 
 
+def add_teaching_scope_argument(parser):
+    """The same JSON object is accepted by query, manual, mock and lesson commands."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('教学范围内有重复字段')
+        return obj
+
+    class Scope(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            if getattr(namespace, self.dest, None) is not None:
+                parser.error('--teaching-scope 只能指定一次')
+            try:
+                data = json.loads(values, object_pairs_hook=unique)
+            except ValueError as exc:
+                parser.error(f'--teaching-scope JSON 无效：{exc}')
+            if not isinstance(data, dict):
+                parser.error('--teaching-scope 须为 JSON 对象')
+            setattr(namespace, self.dest, data)
+
+    parser.add_argument('--teaching-scope', action=Scope, metavar='JSON',
+                        help='章内上限 stage_limits 和排除词 ID 列表 exclude_terms')
+
+
 def parse_args(argv=None, ap=None):
     ap = ap or argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--topic', action='append', help='板块码或板块名，可重复')
@@ -58,6 +82,7 @@ def parse_args(argv=None, ap=None):
     ap.add_argument('--semantic', help='离线全文与受控词重排，所有硬过滤条件仍生效')
     ap.add_argument('--teaching', help='用口语指定训练目标，如“出点牛二的题”，只选目标与进度均已核实的题')
     ap.add_argument('--taught-through', help='指定教学进度，如“学到牛顿第二定律”，可单独使用')
+    add_teaching_scope_argument(ap)
     ap.add_argument('--skill', help='技能标签子串，与 --keyword 同用时匹配任一条件')
     ap.add_argument('--unique-family', action='store_true', help='每个题族只返回排序最靠前的合格题')
     ap.add_argument('--id', action='append')
@@ -75,7 +100,7 @@ def parse_args(argv=None, ap=None):
     progress.add_argument('--up-to', help='按题库顺序学到指定板块（含该板块）')
     progress.add_argument('--allowed-topic', action='append', help='已授板块码或名称，可重复')
     ap.add_argument('--scope-mode', choices=SCOPE_MODES, default='strict')
-    ap.add_argument('--student', help='排除该生已用题及同族题')
+    ap.add_argument('--student', help='沿用已登记进度，排除该生已用题及同族题')
     ap.add_argument('--all-status', action='store_true')
     ap.add_argument('--level', action='extend', type=level_range, help='等级或闭区间（L2-L4），可重复')
     ap.add_argument('--review-status', choices=REVIEW_STATUSES)
@@ -228,7 +253,7 @@ SPEC_REPEATABLE = (*TERM_FILTERS, 'topic', 'exclude_topic', 'id', 'tag', 'pool',
                    'region', 'source_kw', 'exclude_source', 'exclude_keyword')
 SPEC_ALIASES = dict(type='question_types', level='levels', allowed_topic='allowed_topics')
 SPEC_LISTS = ('question_types', 'levels', 'allowed_topics', *SPEC_REPEATABLE)
-SPEC_FIELDS = {*SPEC_CHOICES, *SPEC_TEXT, *SPEC_INTS, *SPEC_LISTS}
+SPEC_FIELDS = {'teaching_scope', *SPEC_CHOICES, *SPEC_TEXT, *SPEC_INTS, *SPEC_LISTS}
 
 
 def _spec_value(field, value):
@@ -255,23 +280,36 @@ def _has_concept_tables(conn):
     return conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='concepts'").fetchone() is not None
 
 
-def _teaching_plan(conn, args, allowed):
+def explicit_topics(progress, requested):
+    """Teachers may declare unknown topics, but cannot override recorded exclusions."""
+    denied = {row['topic_code'] for row in progress.get('progress', ()) if row['status'] == 'not_taught'}
+    return [topic for topic in requested if topic not in denied]
+
+
+def _query_scope(conn, args, allowed):
     teaching = getattr(args, 'teaching', None)
     through = getattr(args, 'taught_through', None)
-    if teaching is None and through is None:
-        return None
+    structured = getattr(args, 'teaching_scope', None)
+    need_plan = any(v is not None for v in (teaching, through, structured))
+    student = getattr(args, 'student', None)
+    if student is not None and (need_plan or not args.all_status):
+        # Legacy history-only banks have no progress records. A request for
+        # teaching limits still needs explicit scope when the profile is empty.
+        if need_plan or (conn.execute("SELECT 1 FROM sqlite_schema WHERE name='student_progress'").fetchone()
+                         and conn.execute('SELECT 1 FROM student_progress LIMIT 1').fetchone()):
+            from student_performance import progress_scope
+
+            progress = progress_scope(conn, student)
+            if allowed is not None:
+                allowed = explicit_topics(progress, allowed)
+            elif need_plan or progress.get('progress'):
+                allowed = progress['allowed_topics']
+    if not need_plan:
+        return allowed, None
     from teaching_scope import resolve_teaching
 
-    denied = []
-    if getattr(args, 'student', None) is not None:
-        from student_performance import progress_scope
-
-        progress = progress_scope(conn, args.student)
-        denied = [row['topic_code'] for row in progress.get('progress', ()) if row['status'] == 'not_taught']
-        # An empty recorded set is a scope too. Never infer a prefix across gaps.
-        if allowed is None:
-            allowed = progress['allowed_topics']
-    return resolve_teaching(conn, teaching, through, allowed_topics=allowed, not_taught=denied)
+    plan = resolve_teaching(conn, teaching, through, allowed_topics=allowed, teaching_scope=structured)
+    return plan['allowed_topics'], plan
 
 
 def resolve_query_spec(raw_spec, *, rubric_version, conn):
@@ -294,7 +332,11 @@ def resolve_query_spec(raw_spec, *, rubric_version, conn):
             raise ValueError(f'未知查询字段 {name!r}')
         if field in options:
             raise ValueError(f'{field} 重复指定，请只使用一个字段名')
-        if field in SPEC_LISTS:
+        if field == 'teaching_scope':
+            if not isinstance(value, dict):
+                raise ValueError('teaching_scope 须为 JSON 对象')
+            options[field] = value
+        elif field in SPEC_LISTS:
             if not isinstance(value, list):
                 if name not in SPEC_ALIASES and field not in SPEC_REPEATABLE:
                     raise ValueError(f'{name} 须为列表')
@@ -330,10 +372,9 @@ def resolve_query_spec(raw_spec, *, rubric_version, conn):
             spec[field] = allowed_topics(argparse.Namespace(up_to=None, allowed_topic=spec[field]), taxonomy)
     for field in TERM_FILTERS:
         spec.pop(field, None)
-    plan = _teaching_plan(conn, args, allowed)
+    allowed, plan = _query_scope(conn, args, allowed)
     if plan is not None:
         spec.update(teaching_plan=plan, scope_mode='strict')
-        allowed = plan['allowed_topics']
     return dict(spec, rubric_version=rubric_version, allowed_topics=allowed,
                 controlled_term_ids=resolve_terms(conn, args, _has_concept_tables(conn)))
 
@@ -422,16 +463,25 @@ def scope_bucket(params, allowed, has_concepts):
     main_out = f'q.topic_code NOT IN {topics}'
     if not has_concepts:
         return f'CASE WHEN {main_out} THEN 1 ELSE 2 END'
-    known = '''FROM question_concepts qc JOIN concepts c ON c.id=qc.concept_id
-               WHERE qc.question_id=q.id AND c.dimension='concept' '''
+    links = '''FROM question_concepts qc JOIN concepts c ON c.id=qc.concept_id
+               WHERE qc.question_id=q.id'''
+    outside = f"(c.dimension='concept' AND coalesce(c.curriculum_topic,c.topic_code,'') NOT IN {topics})"
+    # Only the teaching stages, never a model's default category, imply a chapter.
+    stages = ROOT / 'config/teaching_stages.json'
+    if stages.is_file():
+        excluded = [term for chapter in json.loads(stages.read_text(encoding='utf-8'))['topics']
+                    if chapter['topic'] not in allowed for stage in chapter['stages'] for term in stage['terms']]
+        if excluded:
+            params.append(json.dumps(excluded))
+            outside += f" OR (c.dimension='model' AND c.id IN (SELECT value FROM json_each(?{len(params)})))"
     required = 'json_each(cs.required_topics_json)'
     return f"""CASE
         WHEN {main_out} AND (q.topic_code<>'P17' OR (
-            NOT EXISTS (SELECT 1 {known} AND c.topic_code='P17')
+            NOT EXISTS (SELECT 1 {links} AND c.dimension='concept' AND c.topic_code='P17')
             AND NOT EXISTS (SELECT 1 FROM {required})
         )) THEN 1
         WHEN EXISTS (SELECT 1 FROM {required} WHERE type<>'text' OR value NOT IN {topics}) THEN 1
-        WHEN EXISTS (SELECT 1 {known} AND coalesce(c.curriculum_topic,c.topic_code,'') NOT IN {topics}) THEN 1
+        WHEN EXISTS (SELECT 1 {links} AND ({outside})) THEN 1
         WHEN cs.scope_status='complete' THEN 0
         ELSE 2 END"""
 
@@ -532,8 +582,12 @@ def page_sql(args, base, params, scope, semantic=False, *, paginate=True, count_
         summary_select += 'semantic_matches, '
     total = (f', totals AS (SELECT {count_expression} AS total{summary_columns} FROM {count_from})'
              if with_total else '')
-    from_page = 'totals LEFT JOIN page ON 1 LEFT JOIN questions q USING(id)' if with_total else (
-        'page JOIN questions q USING(id)')
+    from_page = 'totals LEFT JOIN page ON 1' if with_total else 'page'
+    if getattr(args, 'identities_only', False):
+        fields = 'page.id, page.family_id'
+    else:
+        fields = f'q.*, {PROFILE_FIELDS}'
+        from_page += f" {'LEFT ' if with_total else ''}JOIN questions q USING(id) {PROFILE_JOIN}"
     # Explicit placeholders keep binding order independent of SELECT expressions.
     pagination = f' LIMIT ?{len(params)+1} OFFSET ?{len(params)+2}' if paginate else ''
     return f'''
@@ -542,8 +596,7 @@ def page_sql(args, base, params, scope, semantic=False, *, paginate=True, count_
         page AS (
             SELECT * FROM {selection} ORDER BY {order}{pagination}
         )
-        SELECT {'total, ' if with_total else ''}{summary_select}q.*, {PROFILE_FIELDS} FROM {from_page}
-        {PROFILE_JOIN} ORDER BY {order}
+        SELECT {'total, ' if with_total else ''}{summary_select}{fields} FROM {from_page} ORDER BY {order}
     '''
 
 
@@ -599,16 +652,44 @@ def query(db, args, *, semantic_meta=None, rubric_version=None):
     has_concepts = _has_concept_tables(db)
     controlled = resolve_terms(db, args, has_concepts)
     allowed = allowed_topics(args, taxonomy)
-    plan = _teaching_plan(db, args, allowed)
+    allowed, plan = _query_scope(db, args, allowed)
     if plan is not None:
         args = argparse.Namespace(**vars(args), teaching_plan=plan)
         args.with_meta = args.with_meta or not args.json
-        allowed = plan['allowed_topics']
     if rubric_version is None:
         rubric_version = get_active_rubric_version(db)
     _, used_families = used_questions(db, args.student) if args.student is not None else ((), ())
     return _query(db, args, rubric_version, controlled, allowed, has_concepts,
                   semantic_meta=semantic_meta, used_families=used_families)
+
+
+def _reviewed_page(db, ordered, args, allowed, plan):
+    """Walk the same ranking before family selection. Only passing IDs consume offsets or families."""
+    from itertools import islice
+    from question_qa import check_questions
+
+    selected, seen = [], set()
+    needed = args.offset + args.limit
+    size = min(needed, sys.maxsize)
+    while batch := list(islice(ordered, size)):
+        if len(batch) < size and len(selected) + len(batch) <= args.offset:
+            return []
+        before = len(selected)
+        ids = [ident for ident, family in batch if family not in seen]
+        registered = db.execute("""SELECT question_id FROM question_qa
+                                   WHERE question_id IN (SELECT value FROM json_each(?))""", (json.dumps(ids),))
+        decisions = check_questions(db, [r[0] for r in registered], allowed_topics=allowed, teaching_plan=plan)
+        for ident, family in batch:
+            if family in seen or (ident in decisions and decisions[ident]['bucket']):
+                continue
+            if args.unique_family:
+                seen.add(family)
+            selected.append(ident)
+            if len(selected) == needed:
+                return selected[args.offset:]
+        # Grow only on a run of rejected or duplicate candidates.
+        size = min(512, size * 2 if len(selected) == before else needed - len(selected))
+    return selected[args.offset:]
 
 
 def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, semantic_meta=None,
@@ -639,9 +720,10 @@ def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, seman
         params.append(json.dumps(question_ids))
         candidates = (f'json_each(?{len(params)}) requested '
                       'CROSS JOIN questions q ON q.id=requested.value')
-    # Apply the sparse reviews before ranking, family selection and pagination.
-    # Only registered IDs matching this query need current card/asset verification.
-    if not args.all_status and db.execute("SELECT 1 FROM sqlite_schema WHERE name='question_qa'").fetchone():
+    # Counts and review examples cover every matching registered ID, including off-page failures.
+    reviews = not args.all_status and db.execute("SELECT 1 FROM sqlite_schema WHERE name='question_qa'").fetchone()
+    page_reviews = reviews and paginate and args.json and not args.with_meta
+    if reviews and not page_reviews:
         from question_qa import check_questions
 
         registered = db.execute(f"""SELECT q.id FROM {candidates} {PROFILE_JOIN}{scope_join}{where}
@@ -681,6 +763,11 @@ def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, seman
         if scores is not None:
             db.create_function('bank_semantic', 1, lambda ident: scores.get(ident, 0.0), deterministic=True)
 
+    def ranked(source, bindings):
+        ranking = argparse.Namespace(**(vars(args) | dict(unique_family=False, identities_only=True)))
+        statement = page_sql(ranking, source, bindings, scope, semantic=scores is not None, paginate=False)
+        yield from cursor.execute(statement, bindings)
+
     def fetch(source, bindings, count_base=None):
         statement = page_sql(args, source, bindings, scope, semantic=scores is not None,
                              paginate=paginate, count_base=count_base)
@@ -697,15 +784,28 @@ def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, seman
             bindings = [*params, json.dumps(ids)]
             source = (f'FROM json_each(?{len(bindings)}) hits CROSS JOIN questions q ON q.id=hits.value '
                       f'{PROFILE_JOIN}{scope_join}{where}')
-            page = fetch(source, bindings, None if args.json else base).fetchall()
-            if len(page) == args.limit and page and page[0]['id'] is not None:
-                results = page
+            if page_reviews:
+                from itertools import chain
+
+                # All cutoff ties are in the prefix. Continue with lower scores only if needed.
+                tail = base + f' AND q.id NOT IN (SELECT value FROM json_each(?{len(bindings)}))'
+                results = chain(ranked(source, bindings.copy()), ranked(tail, bindings))
+            else:
+                page = fetch(source, bindings, None if args.json else base).fetchall()
+                if len(page) == args.limit and page and page[0]['id'] is not None:
+                    results = page
     rows = []
     total = None
     summary = None
     review_ids = None
     semantic_matches = None
-    if results is None:
+    if page_reviews:
+        ordered = results if results is not None else ranked(base, params)
+        ids = _reviewed_page(db, ordered, args, allowed, plan)
+        results = cursor.execute(f"""SELECT q.*, {PROFILE_FIELDS} FROM json_each(?3) hits
+                                     CROSS JOIN questions q ON q.id=hits.value {PROFILE_JOIN}
+                                     ORDER BY hits.key""", (*params[:2], json.dumps(ids)))
+    elif results is None:
         results = fetch(base, params)
     for result in results:
         row = dict(result)
@@ -718,7 +818,7 @@ def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, seman
                 review_ids = row.pop('review_ids')
         if row['id'] is not None:
             rows.append(row)
-    if args.json:
+    if args.json and not getattr(args, 'identities_only', False):
         hydrate_page(cursor, rows, has_concepts, include_required_topics=strict_profile,
                      source_match=matching_source(args))
     if semantic_meta is not None and semantic_matches is not None:
@@ -737,10 +837,11 @@ def _query(db, args, rubric_version, controlled, allowed, has_concepts, *, seman
     return total, rows, summary
 
 
-def _select_spec(conn, spec, *, paginate, choose_family_representative, question_ids=None):
+def _select_spec(conn, spec, *, paginate, choose_family_representative, question_ids=None, identities_only=False):
     args = argparse.Namespace(**dict.fromkeys(SPEC_FIELDS))
     vars(args).update(spec, type=None, level=spec.get('levels'), json=True, with_meta=True,
-                      part='', all_status=False, student=None, unique_family=choose_family_representative)
+                      part='', all_status=False, student=None, unique_family=choose_family_representative,
+                      identities_only=identities_only)
     meta = {}
     total, items, summary = _query(
         conn, args, spec['rubric_version'], spec['controlled_term_ids'], spec['allowed_topics'],
@@ -752,16 +853,17 @@ def _select_spec(conn, spec, *, paginate, choose_family_representative, question
     return result
 
 
-def select_candidates(conn, spec, *, paginate=True, choose_family_representative=True):
+def select_candidates(conn, spec, *, paginate=True, choose_family_representative=True, identities_only=False):
     """Select ready questions with valid whole profiles at the resolved version.
 
     items use the query JSON fields and include required_topics for scope snapshots.
+    identities_only returns just id and family_id without changing eligibility or order.
     With choose_family_representative, keep the first eligible member per family.
     total counts that selected set before paging; scope_summary counts before
     family selection (or is None without a scope). paginate=False ignores offset
     and limit and returns the full selected set in query order.
     """
-    return _select_spec(conn, spec, paginate=paginate,
+    return _select_spec(conn, spec, paginate=paginate, identities_only=identities_only,
                         choose_family_representative=choose_family_representative)
 
 

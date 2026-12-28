@@ -38,6 +38,9 @@ class Curriculum:
                     self.steps[normalize(word)] = topic, n
                 for ident in stage['terms']:
                     self.position[ident] = topic, n
+        self.projectile_terms = {term for stage in self.stages['P4']
+                                 if {'M.horizontal_projectile', 'M.oblique_projectile'}.intersection(stage['terms'])
+                                 for term in stage['terms']}
         self.terms, self.lookup = {}, {}
         self.trusted = set()
         self.present = bool(conn.execute("SELECT 1 FROM sqlite_schema WHERE name='concepts'").fetchone())
@@ -56,6 +59,48 @@ class Curriculum:
         for ident, (_, dimension, topic) in self.terms.items():
             if dimension == 'concept' and ident in self.position and self.position[ident][0] != topic:
                 raise ValueError(f'教学阶段与随章板块不符：{ident}')
+
+    def constraints(self, *scopes):
+        """Read only teacher inputs. A second scope can tighten, never replace, the first."""
+        limits, blocked = {}, set()
+        for scope in scopes:
+            if not isinstance(scope, dict) or scope.keys() - {'stage_limits', 'exclude_terms'}:
+                raise ValueError('teaching_scope 只接受 stage_limits 和 exclude_terms')
+            caps, terms = scope.get('stage_limits', {}), scope.get('exclude_terms', [])
+            if not isinstance(caps, dict) or not isinstance(terms, list) or not (caps or terms):
+                raise ValueError('teaching_scope 需提供章内上限对象 stage_limits 或排除词列表 exclude_terms')
+            for topic, value in caps.items():
+                if topic not in self.stages:
+                    raise ValueError(f'未知教学板块：{topic}')
+                stages = self.stages[topic]
+                step = next((n for n, s in enumerate(stages, 1) if s['name'] == value), value)
+                if type(step) is not int or not 1 <= step <= len(stages):
+                    raise ValueError(f'{topic} 教学阶段须为本章阶段全名或 1–{len(stages)} 的整数')
+                limits[topic] = min(limits.get(topic, step), step)
+            for term in terms:
+                if not isinstance(term, str) or term not in self.terms:
+                    raise ValueError(f'exclude_terms 需使用受控词 ID，无法识别 {term!r}')
+                blocked.add(term)
+        return limits, blocked
+
+    def knowledge(self, ident, allowed, limits, blocked):
+        """Classify a term once for both SQL filtering and per-unit requirements."""
+        _, dimension, subject = self.terms[ident]
+        position = self.position.get(ident)
+        # Only concepts and explicitly located models imply a chapter.
+        topic = position[0] if position else subject if dimension == 'concept' else None
+        if ident in blocked or (topic and allowed is not None and topic not in allowed):
+            return topic, 'blocked'
+        if topic not in limits:
+            return topic, None
+        if position:
+            return topic, 'evidence' if position[1] <= limits[topic] else 'blocked'
+        # A shared formula can accompany a verified projectile model, never prove one.
+        if ident == 'P4.projectile_range':
+            first = self.position.get('M.horizontal_projectile')
+            if first and limits[topic] >= first[1]:
+                return topic, 'shared'
+        return topic, 'review'
 
     def name(self, ident):
         return self.terms[ident][0] if ident in self.terms else ident
@@ -190,12 +235,14 @@ def _context_goal(text, context, allowed):
     return Mention(label, next(iter(topics)) if len(topics) == 1 else None, None)
 
 
-def resolve_teaching(conn, teaching=None, taught_through=None, *, allowed_topics=None, not_taught=()):
+def resolve_teaching(conn, teaching=None, taught_through=None, *, allowed_topics=None, not_taught=(),
+                     teaching_scope=None):
     """Return a JSON-safe plan. None means no teaching filter, [] means no allowed chapters."""
-    if teaching is None and taught_through is None:
+    if teaching is None and taught_through is None and teaching_scope is None:
         return None
     c = Curriculum(conn)
     chapters = list(c.stages)
+    caps, exclusions = c.constraints(teaching_scope) if teaching_scope is not None else ({}, set())
     issues, notices, notes = [], [], []
     text = normalize(teaching or '')
     requests = _parse(c, text) if text else []
@@ -215,13 +262,15 @@ def resolve_teaching(conn, teaching=None, taught_through=None, *, allowed_topics
         grouped[mode].append(m)
     goals = grouped['target']
     if teaching is not None and not goals:
-        broad = _context_goal(text, grouped['through'] + grouped['allowed'] + grouped['learned'], allowed_topics)
+        context = [Mention(c.chapter(t), t, n) for t, n in caps.items()]
+        broad = _context_goal(text, grouped['through'] + grouped['allowed'] + grouped['learned'] + context,
+                              allowed_topics)
         if broad and broad.topic:
             goals.append(broad)
             notes.append('按已知进度定位本章')
         elif broad:
             issues.append('无法确定所指章节，请指定板块或 --taught-through')
-        elif not requests and not ((ceilings or allowed_topics is not None) and re.fullmatch(
+        elif not requests and not ((caps or ceilings or allowed_topics is not None) and re.fullmatch(
                 r'(?:只|仅)?(?:复习|回顾|巩固)(?:已学|已授|学过)(?:内容|知识|部分)?', text)):
             issues.append('未识别训练目标，请使用明确的板块、考点、模型或方法')
         elif any(mode == 'support' for mode, _ in requests) and not any(
@@ -244,7 +293,7 @@ def resolve_teaching(conn, teaching=None, taught_through=None, *, allowed_topics
     if any(i not in c.terms for i in targets):
         issues.append('当前词表缺少目标关联，需复核')
 
-    limits, blocked, skipped = {}, set(), set(not_taught or ())
+    limits, blocked, skipped = {}, exclusions.copy(), set(not_taught or ())
     supplied = set(chapters if allowed_topics is None else allowed_topics)
     unknown = (supplied | skipped) - set(chapters)
     if unknown:
@@ -261,6 +310,12 @@ def resolve_teaching(conn, teaching=None, taught_through=None, *, allowed_topics
             if explicit:
                 supplied &= explicit
         basis = '明确列出的已授板块'
+    # A chapter cap never adds a topic to a profile or an explicit set. Without
+    # either, it supplies the cumulative horizon instead of a training target.
+    if caps and not basis:
+        inferred = True
+        supplied &= set(chapters[:1+max(chapters.index(t) for t in caps)])
+        basis = '按指定阶段推断累计范围'
     ends = grouped['through'] + grouped['before']
     if ends:
         topics = [m.topic for m in ends if m.topic]
@@ -299,8 +354,10 @@ def resolve_teaching(conn, teaching=None, taught_through=None, *, allowed_topics
 
     cover(listed + learned)
     cover([m for m in goals if re.search(_START + '|基础', m.word)])
-    if inferred:
+    if inferred and not caps:
         cover(goals + support + learned)
+    for topic, step in caps.items():
+        cap(topic, step)
     for m in grouped['through']:
         if m.step:
             cap(m.topic, m.step)
@@ -313,6 +370,9 @@ def resolve_teaching(conn, teaching=None, taught_through=None, *, allowed_topics
             cap(m.topic, first-1)
     allowed = [t for t in chapters if t in supplied and t not in skipped]
     limits = {t: limits[t] for t in allowed if t in limits}
+    for topic in caps:
+        if topic not in allowed:
+            notices.append(f'{c.chapter(topic)}不在已授范围内，章内上限不增加已授板块')
 
     def beyond(ident):
         topic, n = c.position.get(ident, (None, None))
@@ -341,6 +401,7 @@ def resolve_teaching(conn, teaching=None, taught_through=None, *, allowed_topics
     if optional:
         summary.append('可借用' + '、'.join(optional))
     progress = {m.topic: m.step for m in grouped['through'] if m.topic in allowed}
+    progress.update({t: n for t, n in caps.items() if t in allowed})
     progress.update(limits)
     if progress:
         summary.append('、'.join(c.chapter(t) + ('学到' + c.stages[t][n-1]['name'] if n else '（整章）')
@@ -348,8 +409,8 @@ def resolve_teaching(conn, teaching=None, taught_through=None, *, allowed_topics
     elif allowed_topics is not None:
         summary.append('未指定章内细分进度')
     denied = grouped['exclude'] + grouped['unlearned']
-    if denied:
-        summary.append('排除' + '、'.join(m.word for m in denied))
+    if denied or exclusions:
+        summary.append('排除' + '、'.join([m.word for m in denied] + [c.name(i) for i in sorted(exclusions)]))
     plan = dict(allowed_topics=allowed, targets=targets, target_topics=target_topics, limits=limits,
                 blocked=sorted(blocked), conflicts=list(dict.fromkeys(issues + notices)), unresolved=bool(issues),
                 concept_only=concept_only, inferred=inferred, summary='；'.join(summary + notes))
@@ -380,23 +441,24 @@ def _rules(conn, params, scope_sql, plan):
     c = Curriculum(conn)
     limits = plan['limits']
     targets = set(plan['targets'])
+    allowed = set(plan['allowed_topics'])
     blocked = set(plan['blocked'])
-    skill_signals = set()
-    evidence = defaultdict(set)
-    for ident, (_, dimension, topic) in c.terms.items():
-        where = c.position.get(ident)
-        if where:
-            topic, step = where
-            if topic in limits:
-                if step > limits[topic]:
-                    blocked.add(ident)
-                else:
-                    evidence[topic].add(ident)
-            if dimension == 'model' and topic not in plan['allowed_topics']:
+    skill_signals, uncertain = set(), set()
+    evidence, shared = defaultdict(set), set()
+    for ident, (_, dimension, _) in c.terms.items():
+        topic, status = c.knowledge(ident, allowed, limits, plan['blocked'])
+        if status == 'blocked':
+            if topic and topic not in allowed:
+                skill_signals.add(ident)  # The base scope SQL already rejects these links.
+            else:
                 blocked.add(ident)
-        if dimension == 'concept' and topic not in plan['allowed_topics']:
-            skill_signals.add(ident)
-        if (dimension == 'concept' or (where and not plan.get('concept_only'))) and topic in plan['target_topics']:
+        elif status == 'evidence':
+            evidence[topic].add(ident)
+        elif status == 'shared':
+            shared.add(ident)
+        elif status == 'review':
+            uncertain.add(ident)
+        if (dimension == 'concept' or not plan.get('concept_only')) and topic in plan['target_topics']:
             targets.add(ident)
     if blocked:
         yield linked(among(blocked)), 1, '主项、副项或先备涉及排除内容或超出细分进度'
@@ -404,6 +466,12 @@ def _rules(conn, params, scope_sql, plan):
            2, '必需章节未核全或缺失')
     primary = "tc.role='primary' AND tc.confidence<>'rule'"
     yield 'NOT ' + linked(primary), 2, '没有核定的主项关联'
+    if uncertain:
+        skill_signals.update(uncertain)
+        yield linked(among(uncertain)), 2, '所需考点缺少当前细分进度依据，需复核'
+    if shared:
+        verified = linked("tc.confidence<>'rule' AND " + among(c.projectile_terms & evidence['P4']))
+        yield f'{linked(among(shared))} AND NOT {verified}', 2, '射程缺少对应抛体阶段的核定依据'
     for topic in limits:
         ids = evidence[topic]
         t = bind(topic)
@@ -412,14 +480,6 @@ def _rules(conn, params, scope_sql, plan):
         yield f'{required} AND NOT {verified}', 2, f'{topic} 缺少核定的细分进度依据'
     if targets or plan['target_topics']:
         yield 'NOT ' + linked(primary + ' AND ' + among(targets)), 1, '核定的主项不匹配训练目标'
-
-    # A shared range formula can support several kinds of projectile motion. It
-    # cannot certify either one, and needs review before the earliest such lesson.
-    if 'M.horizontal_projectile' in c.position:
-        topic, first = c.position['M.horizontal_projectile']
-        if topic in limits and limits[topic] < first:
-            skill_signals.add('P4.projectile_range')
-            yield linked(among(['P4.projectile_range'])), 2, '涉及抛体水平射程，尚未学到抛体运动，需复核'
 
     # Skills are weak, negative-only evidence. Check them only for otherwise
     # eligible candidates, never as a source of primary goals or admission.

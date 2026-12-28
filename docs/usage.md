@@ -77,7 +77,7 @@ WORK=shards/packs/work_001
   --up-to 动量 --ids "$ID1" "$ID2" --output-dir "$WORK"
 ```
 
-- `query_bank.py` 默认仅筛 `ready` 题，同时传入 `--keyword` 与 `--skill` 时取并集。普通检索传入 `--student` 会排除该生已用或作答题目的历史同族。`--unique-family` 使返回结果每族最多一题，也可单独使用。自然语言需求到查询参数的映射见 [AGENTS.md](../AGENTS.md)。
+- `query_bank.py` 默认仅筛 `ready` 题，同时传入 `--keyword` 与 `--skill` 时取并集。普通检索用 `--student` 同时排除已用或作答的同族题，并按已登记进度筛选，指定 `--id` 也一样。没有进度记录且未指定教学条件时仍可只做历史避重。`--unique-family` 使返回结果每族最多一题，也可单独使用。自然语言需求到查询参数的映射见 [AGENTS.md](../AGENTS.md)。
 - `--ids` 按给定顺序核验真实整题与当前已评级画像，并冻结题卡和素材。手选允许同题族的不同 ID，禁止重复 ID，报告同族复用；可用 `--kind` 指定受控卷种，用重复的 `--answer-space 位置=厘米` 指定计算题留白。带学生时检查用题、作答历史及已授范围。范围可用 `--up-to` 或重复的 `--allowed-topic` 明确提供，也可沿用档案中明确登记的已授集合。缺范围报 `SCOPE_REQUIRED`。省略 `--student` 可生成通用练习草稿。
 - `check_pack.py --spec pack_spec.json --out "$WORK"` 可单独预检和冻结，也支持换题。`--spec` 出稿遇到转换失败时，可用已保存的锁通过 `--lock` 重新渲染。非空输出目录不可复用。
 - 草稿目录包含 `pack_lock.json`、`cards/` 素材快照、双版可编辑 Word、双版 PDF 和 `layout_audit.json`。省略 `--output-dir` 的手选刷题包放在 `交付/_出卷工作稿/<学生或通用>/<卷种>_<编号>_<生成日期>/`。草稿始终只读主库，`--no-record` 是兼容别名。
@@ -100,6 +100,8 @@ WORK=shards/packs/work_001
 | `--exclude-keyword`、`--exkw` | 可重复，排除题干、事实、破题或技能标签 JSON 中命中任一子串的题 |
 | `--has-images` | 按学生题面插图标记筛选，取 `true` / `yes` 或 `false` / `no`。统计题干、小问、各级选项及其中表格里的图，排除答案、解析、存档原图和 OLE 公式预览 |
 | `--semantic` | 用教师口语描述给全部合规题重排。仍用独立的题型、难度、进度等参数执行硬过滤 |
+| `--teaching`、`--taught-through` | 分别指定主练目标和解题进度，可单用或合用。教学筛选只放行已核实的题，即使传入 `best-effort`，待复核题也不入选 |
+| `--teaching-scope` | 用 JSON 指定章内上限和排除词，按严格模式筛选。可与口语目标及显式板块集合合用 |
 | `--concept`、`--model`、`--method`、`--term` | 受控词接受标准 ID、标准名或登记别名。前三项优先在指定维度解析，`--term` 不限维度。同参数多值和跨参数均取交集。见 [受控词表](../config/concepts.json) |
 | `--role` | 显式指定 `primary`、`secondary`、`prereq` 时，每个指定词都须符合该角色。`any` 接受任意角色。省略时，每个词都须关联，且其中至少一个是主项 |
 | `--up-to`、`--allowed-topic` | 按已授进度筛题，二者互斥。`--up-to P11` 按 P1–P17 数值顺序含 P11，跳章进度逐个指定 `--allowed-topic`。两者均接受板块码或全名 |
@@ -128,15 +130,47 @@ WORK=shards/packs/work_001
 ### 受控词与已授进度
 
 ```sh
+"$PY" tools/query_bank.py --teaching "出点牛二的题" --taught-through "刚学牛二" --json --with-meta
+"$PY" tools/query_bank.py --term P3.newtons_second_law --role primary --teaching-scope '{"stage_limits":{"P3":"牛顿第二定律入门"},"exclude_terms":["P3.newtons_third_law"]}' --json --with-meta
 "$PY" tools/query_bank.py --concept 牛顿第二定律 --model 轻绳与轻杆模型 --method 正交分解 \
   --up-to 磁场 --scope-mode best-effort --unique-family --json --with-meta
 ```
 
+有档案进度时，默认只用已授集合，保留跳章。未登记进度且未指定范围或教学要求时，单用 `--student` 只做历史避重。显式 `--allowed-topic` 或 `--up-to` 可补充未知板块，不能覆盖明确未授。章内上限只限制对应板块。未指定学生及板块集合时，查题按最远的指定阶段向前累计。仅给口语目标时，能定位阶段的目标沿用教学顺序推断。带学生且要求教学筛选时，缺进度要明确给出已授板块。
+
+`stage_limits` 填板块码与[阶段全名](../config/teaching_stages.json)或本章从 1 起算的序号。`exclude_terms` 填[受控词 ID](../config/concepts.json)列表。两项至少填一项。主练目标仍用 `--teaching` 或受控词和角色参数。主项、副项、先备及逐问核查登记的必需知识都受限制，独立小问缺少相应的阶段依据时待复核。
+
+手选、教案和个人广东卷可用相同的 `--teaching-scope` 参数。普通卷单和个人广东卷单可在顶层填 `"teaching_scope": {"stage_limits":{"P3":2}}`。普通卷单还可在 `groups[].filters` 里填写。整卷、组内和口语进度同时生效，章内上限取更早者，排除词合并。换题、首次采用时按冻结限制和当前进度复核。
+
+`--json --with-meta` 的 `teaching` 给出主练目标、进度依据、允许范围和冲突。`inferred` 表示是否推断了进度，`unresolved` 为真时先确认教学要求，自动入选为零。`review_count` 统计去重前的待复核题，`review_examples` 最多列 5 个题号及原因。
+
 受控词按归一化后的完整词匹配。指定维度未命中时，跨维度的唯一命中会自动采用其实际维度并在标准错误流提示。未知或歧义词会报错并列出候选。`--role` 需与至少一个受控词参数合用。原有 `--keyword`、`--skill` 和 `--tag` 仍查原始题干和画像字段。
 
-进度门禁同时检查题目板块、全部已登记必需板块和所有角色的 `concept` 关联，并在题族去重前执行。`model` 和 `method` 的默认板块只用于归类。P17 随章实验按考点的随章板块和已登记必需板块判断，独立实验按 P17。规则归并生成的范围为 `unverified`，可用 `best-effort` 检索已知范围合格的题。
+进度门禁同时检查题目板块、全部已登记必需板块和所有角色的 `concept` 关联，以及教学阶段表中有明确位置的模型，并在题族去重前执行。跨章模型和方法的默认板块只用于归类。P17 随章实验按考点的随章板块和已登记必需板块判断，独立实验按 P17。规则归并生成的范围为 `unverified`，可用 `best-effort` 检索已知范围合格的题。
 
-JSON 每题返回精简 `concepts` 和 `scope_status`。有进度条件且使用 `--with-meta` 时，`scope_summary` 按去重前候选题数统计模式放行数 `eligible`、已知超界数 `out_of_scope`、范围内未核全数 `unverified`。`best-effort` 中最后一项已计入放行数。分页的 `total` 仍按去重选项统计。
+JSON 每题返回精简 `concepts` 和 `scope_status`。有进度条件且使用 `--with-meta` 时，`scope_summary` 按去重前候选题数统计模式放行数 `eligible`、已知超界数 `out_of_scope`、范围内未核全数 `unverified`。普通检索用 `best-effort` 时最后一项已计入放行数。启用教学筛选时，`out_of_scope` 还包含主练目标不符的题，`unverified` 只计待复核题。分页的 `total` 仍按去重选项统计。
+
+### 题目核查
+
+日常卷单用 `check_pack.py --spec pack_spec.json --out "$WORK"` 预检并冻结到独立空目录，手选和广东模拟卷看草稿工作报告。`question_qa` 给出同版已审数 `checked`、未审数 `unreviewed` 和按题位列出的 `hints`。先看 `focus`，再看 `standard`。自动提示只安排核查顺序，不能证明物理正确。
+
+```sh
+"$PY" tools/question_qa.py export --ids Q00112233445566778899aabb --out review.jsonl
+"$PY" tools/question_qa.py check --file review.jsonl
+"$PY" tools/question_qa.py check --file review.jsonl --apply
+```
+
+导出文件须尚不存在，填写审核代号 `reviewer` 和各单元的 `conditions`、`answer`、`solution`（`ok` / `wrong` / `disputed`）、`required_topics`、`required_terms` 与 `evidence`。先用不带 `--apply` 的 `check` 校验，确认后用 `--apply` 登记。普通检索、新锁和首次采用均拦截已知错题、未决争议、失效审定和不合进度的题。
+
+**备份、恢复与换库**：审题记录属于全库，单个学生的导出文件不包含这批记录。换库前在原库备份，目标库先预检再 `--apply` 补入缺失记录：
+
+```sh
+"$PY" tools/question_qa.py backup --out shards/question_qa.json
+"$PY" tools/question_qa.py restore --file shards/question_qa.json
+"$PY" tools/question_qa.py restore --file shards/question_qa.json --apply
+```
+
+也可将 `--file` 指向含审题表的每日 SQLite 恢复点。若目标库同题号材料已变更或无法核实，`stale_ids` 与 `unreadable_ids` 会列出须重新审定的题；完全相同的记录自动跳过；缺题、目标已有不同审定或备份损坏时整批拒收。
 
 ### 离线全文与语义重排
 
@@ -227,11 +261,13 @@ RUN=shards/family_v2/run_001
 
 ```sh
 "$PY" tools/build_exam.py --gd-mock "$SPEC" --output-dir "$OUT"
+"$PY" tools/build_exam.py --gd-mock "$SPEC" --student "$NAME" --pack-number "模拟练习31"
 "$PY" tools/build_lesson.py --spec "$SPEC" --output-dir "$OUT"
 "$PY" tools/build_lesson.py --lock "$OUT/pack_lock.json"
 ```
 
 - **广东模拟卷**：可选 `"show_source":true` 在学生版题下显示出处，默认关闭。冻结时保存出处，按锁重导出时沿用快照。`single_choice` 放 7 道单选 ID，`multiple_choice` 放 3 道多选 ID，`non_choice` 放 5 道实验、计算或填空对象（总分 54 分，默认 `7/9/10/13/15` 分，可通过 `points` 调整，也可用 `kind`、`number` 与 `answer_space_cm` 指定卷头和留白）。仅 `--gd-mock` 依据 [config/paper_structure.json](../config/paper_structure.json) 校验非选择题槽位（第 11、12 题为实验题，第 13–15 题为计算题且第 13 题模块在热学／光学／振动间随机轮换，不提供指定入口）、三层池化配比与单模块护栏（`P17` 实验题按锁中 `scope_snapshot` 所考学科计入对应模块），全部只告警不阻断并写入 `layout_audit.json` 与出稿结果的 `structure` 字段。
+- **个人广东卷**：须同时提供学生和记账包号（命令行 `--student` 与 `--pack-number`，或在卷单写 `"student"` 与 `"pack_number"`）。沿用档案已授集合，也可配合 `allowed_topics`、`up_to` 或 `teaching_scope`；严格排除已用、已答题及同族，历史不全时默认阻止正式采用。两项都省略时为通用卷。
 - **专题教案**：包含年级、时长、时间轴、基础要点、分模块课堂题（标注必讲/机动与教学提示）和课后作业；基础要点中的公式使用成对 `$...$`。
 - 两者均会校验卷单结构并冻结素材，输出双版 Word、PDF 和审计。广东模拟卷严格按题族去重，教案允许同题族的不同 ID 并报告复用，重复 ID 不放行。教案至少一个模块、每个教学单元至少一道题，题目数量和口诀按教学需要安排。计算题可通过 `answer_space_cm` 设置作答留白。省略 `--output-dir` 时默认输出到卷单或锁所在目录。`--gd-mock` 每次从主库核验固定题型和当前画像。专题教案可省略学生做通用草稿，也可带 `--student`、已授范围和可选的 `--number` 冻结。复用普通选题锁做教案时，同时传入题目与顺序一致的 `--spec` 以提供教案结构。
 

@@ -112,7 +112,7 @@ def _check_current_eligibility(db, lock, question_ids, history_policy):
         raise PackError('LOCK_INVALID', '采用题位与锁定题组不一致')
     for name, items in grouped.items():
         plan = plans[name]
-        if plan is not None and spec.get('rendering', {}).get('template') == 'practice':
+        if plan is not None:
             from teaching_scope import explain_questions
 
             details = explain_questions(db, plan, [item['question_id'] for item in items])

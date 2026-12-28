@@ -745,6 +745,9 @@ def export_pdfs(soffice, stage, word, editions, *, audit=False):
 
 
 def scope_arguments(parser):
+    from query_bank import add_teaching_scope_argument
+
+    add_teaching_scope_argument(parser)
     parser.add_argument('--allowed-topic', action='append', help='已授板块，可重复指定')
     parser.add_argument('--up-to', help='按教材顺序学到的板块')
     parser.add_argument('--scope-mode', choices=('strict', 'best-effort'))
@@ -753,6 +756,7 @@ def scope_arguments(parser):
 
 def selected_scope(args):
     return {key: value for key, value in (('allowed_topics', args.allowed_topic), ('up_to', args.up_to),
+                                           ('teaching_scope', args.teaching_scope),
                                            ('scope_mode', args.scope_mode), ('history_policy', args.history_policy))
             if value is not None}
 

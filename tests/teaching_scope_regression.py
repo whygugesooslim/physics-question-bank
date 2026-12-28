@@ -1,4 +1,5 @@
 """Exercise teaching goals and progress through the CLI and pack locks in a disposable bank."""
+import argparse
 from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
@@ -10,7 +11,9 @@ from unittest.mock import patch
 
 import _test_setup
 from build_concepts import read_vocab, sync_vocab
-from check_pack import build_pack
+from build_exam import scope_arguments, selected_scope
+from check_pack import build_pack, freeze_manual
+from gd_mock import load_spec
 import init_db
 from pack_adoption import adopt_pack
 from pack_adoption_regression import artifact_fixture, reject
@@ -18,7 +21,8 @@ import pack_lock
 from pack_selection_regression import STUDENT, cli, group, question, spec
 from profile_rules import V2
 import query_bank
-from teaching_scope import explain_questions, resolve_teaching
+from question_qa import apply_reviews, review_template
+from teaching_scope import Curriculum, explain_questions, resolve_teaching
 
 
 N2 = 'P3.newtons_second_law'
@@ -74,7 +78,7 @@ class TeachingScope(unittest.TestCase):
         with patch.object(sys, 'argv', ['query_bank.py', *args, '--json', '--with-meta']), redirect_stdout(out):
             query_bank.main()
         result = json.loads(out.getvalue())
-        if '--teaching' in args or '--taught-through' in args:
+        if {'--teaching', '--taught-through', '--teaching-scope'}.intersection(args):
             meta = result['teaching']
             self.assertTrue(meta['summary'])
             self.assertIsInstance(meta['inferred'], bool)
@@ -270,7 +274,172 @@ class TeachingScope(unittest.TestCase):
         self.matches([needs_gap, new], *args, '--teaching', GOAL, '--up-to', 'P4')
         denied = self.matches([], *args, '--teaching', '平抛', '--up-to', 'P4')
         self.assertTrue(denied['teaching']['conflicts'])
-        self.assertNotIn('teaching', self.matches([gap], *args, '--id', gap))
+        self.assertNotIn('teaching', self.matches([], *args, '--id', gap))
+        self.matches([new, old], *args)
+        self.matches([gap], *args, '--id', gap, '--allowed-topic', 'P2')
+        self.matches([needs_gap, new, gap, old], *args, '--up-to', 'P4')
+
+    def require_unit(self, q, terms=(), topics=()):
+        row = review_template(self.db, q)
+        row['reviewer'] = '复核甲'
+        for unit in row['checks'].values():
+            unit.update(conditions='ok', answer='ok', solution='ok', evidence='按已知初态求解，单位一致')
+        row['checks']['whole.1'] = row['checks']['whole'] | dict(required_terms=list(terms),
+                                                                  required_topics=list(topics))
+        with self.db:
+            apply_reviews(self.db, [row])
+
+    def test_progress_also_applies_to_plain_ids_and_qa(self):
+        tape = self.add('P17.ticker_tape', topic='P17', required=['P1'])
+        measurement = self.add(ACC, topic='P1')
+        self.require_unit(measurement, ['P17.precision_length_instruments'])
+        args = ('--student', STUDENT, '--id', measurement)
+        self.matches([measurement], *args)  # Legacy use: no progress facts, history exclusion only.
+        self.matches([], *args, '--teaching-scope', '{"stage_limits":{"P1":2}}')
+        self.progress(['P1'], denied=['P17'])
+        for mode in ([], ['--up-to', 'P17'], ['--allowed-topic', 'P1', '--allowed-topic', 'P17']):
+            self.matches([tape], '--student', STUDENT, *mode)
+            result = self.matches([], *args, *mode, '--scope-mode', 'best-effort')
+            self.assertEqual(result['question_qa']['examples'][0]['unit'], 'whole.1')
+        self.matches([measurement], *args, '--all-status')
+
+    def test_stage_input_validation_and_no_derived_fields(self):
+        c = Curriculum(self.db)
+        self.assertEqual((len(c.stages), sum(map(len, c.stages.values()))), (17, 61))
+        for t, stages in c.stages.items():
+            for n, stage in enumerate(stages, 1):
+                self.assertEqual(c.constraints({'stage_limits': {t: stage['name']}}), ({t: n}, set()))
+        invalid = [None, {}, {'limits': {'P3': 2}}, {'stage_limits': {'P4': '牛顿第二定律入门'}},
+                   {'stage_limits': {'P18': 1}}, {'exclude_terms': N3}, {'exclude_terms': ['牛三']},
+                   {'exclude_terms': [N3], 'allowed_topics': ['P3']}, {'unresolved': False},
+                   *[{'stage_limits': {'P3': v}} for v in (0, 6, True, 2.0, '2', [], None)]]
+        for bad in invalid:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                query_bank.resolve_query_spec(dict(teaching_scope=bad), rubric_version=V2, conn=self.db)
+        with self.assertRaises(ValueError):
+            query_bank.resolve_query_spec(dict(teaching_plan={}), rubric_version=V2, conn=self.db)
+        for bad in ('null', '[]', '{"stage_limits":{"P1":1,"P1":4}}'):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.query('--teaching-scope', bad)
+
+    def test_structured_limits_do_not_grant_chapters_or_target_support(self):
+        old = self.add(ACC, topic='P1')
+        force = self.add(FRICTION, topic='P2')
+        valid = self.add(N2)
+        self.add(N2, secondary=(N3,))
+        self.add(N2, prereq=(DIAGRAM,))
+        self.add('M.horizontal_projectile', topic='P4')
+        scope = dict(stage_limits={'P3': '牛顿第二定律入门'}, exclude_terms=[DIAGRAM])
+        args = ('--teaching-scope', json.dumps(scope), '--sort', 'year_desc')
+        data = self.matches([valid, force, old], *args)['teaching']
+        self.assertTrue(data['inferred'])
+        self.assertEqual(data['limits'], {'P3': 2})
+        self.matches([valid], *args, '--teaching', GOAL)
+        self.matches([force, old], *args, '--taught-through', '共点力平衡')
+        self.assertTrue(self.matches([], *args, '--teaching', '牛三')['teaching']['unresolved'])
+        self.progress(['P1', 'P3'], denied=['P4'])
+        self.matches([valid, old], *args, '--student', STUDENT)
+        self.matches([valid], *args, '--student', STUDENT, '--teaching', GOAL)
+        self.matches([valid], *args, '--allowed-topic', 'P3', '--allowed-topic', 'P4', '--student', STUDENT)
+
+    def test_same_rules_for_links_and_extra_requirements(self):
+        for term, expected in [('M.horizontal_projectile', 'OUT_OF_SCOPE'),
+                               ('P4.projectile_range', 'SCOPE_UNVERIFIED'),
+                               (DIAGRAM, 'OUT_OF_SCOPE'), ('P4.relative_velocity', None)]:
+            primary = 'M.river_crossing'
+            link = self.add(primary, topic='P4', secondary=(term,))
+            extra = self.add(primary, topic='P4')
+            self.require_unit(extra, [term])
+            scope = dict(stage_limits={'P4': 1}, exclude_terms=[DIAGRAM])
+            args = ['--teaching-scope', json.dumps(scope), '--id', link, '--id', extra, '--sort', 'year_desc']
+            with self.subTest(term=term):
+                result = self.matches([] if expected else [extra, link], *args)
+                if expected:
+                    issue, = result['question_qa']['examples']
+                    self.assertEqual((issue['unit'], issue['code']), ('whole.1', expected))
+                    self.assertEqual(result['scope_summary']['unverified'], int(expected == 'SCOPE_UNVERIFIED'))
+        self.require_unit(extra, topics=['P4'])
+        self.matches([link], *args)  # A whole-card label does not prove the new subquestion's stage.
+
+    def test_plain_scope_checks_located_models_including_swaps_and_adoption(self):
+        # A cross-chapter method and an unplaced model have no independent chapter requirement.
+        ok = self.add(ACC, topic='P1', secondary=('M.inclined_plane', DIAGRAM))
+        late = self.add(ACC, topic='P1', secondary=('M.block_on_board',))
+        self.matches([ok], '--up-to', 'P2')
+        self.matches([], '--id', late, '--up-to', 'P2', '--scope-mode', 'best-effort')
+        self.matches([ok], '--taught-through', 'P1-P2')
+        folder = self.root/'plain'
+        lock = build_pack(self.db, spec(group('练习', 1), allowed_topics=['P1', 'P2'], sort='year_desc'), folder)
+        self.assertEqual(lock['ordered_items'][0]['question_id'], ok)
+        error = cli('--lock', folder/'pack_lock.json', '--swap', '1='+late, '--out', self.root/'swap',
+                    code='SWAP_INVALID')
+        self.assertEqual(error['invalid_positions'][0]['code'], 'OUT_OF_SCOPE')
+        with self.db:
+            self.db.execute("""INSERT INTO question_concepts(question_id,concept_id,role,confidence)
+                               VALUES (?,'M.connected_bodies','prereq','reviewed')""", (ok,))
+        with patch('pack_audit.verify_layout_audit', return_value={'warnings': []}):
+            reject(self.db, folder, 'OUT_OF_SCOPE')
+
+    def test_range_needs_matching_projectile_evidence(self):
+        distance, horizontal = 'P4.projectile_range', 'M.horizontal_projectile'
+        no_proof = self.add('M.river_crossing', topic='P4', secondary=(distance,))
+        unit = self.add(horizontal, topic='P4')
+        self.require_unit(unit, [distance, 'M.river_crossing'])
+        ok = self.add(horizontal, topic='P4', secondary=(distance,))
+        ok_unit = self.add('M.river_crossing', topic='P4')
+        self.require_unit(ok_unit, [distance, 'P17.projectile_motion'])
+        args = ['--taught-through', '平抛', '--sort', 'year_desc']
+        result = self.matches([ok_unit, ok], *args)
+        self.assertEqual(result['teaching']['review_examples'][0]['id'], no_proof)
+        issue, = result['question_qa']['examples']
+        self.assertEqual((issue['unit'], issue['code']), ('whole.1', 'SCOPE_UNVERIFIED'))
+        self.require_unit(unit, [distance, horizontal])
+        self.matches([ok_unit, ok, unit], *args)
+
+    def test_group_scope_merges_both_ways_and_survives_swap(self):
+        ok = self.add(N2)
+        bad = [self.add(N2, prereq=(term,)) for term in (N3, DIAGRAM, ACC)]
+        restrictions = [dict(stage_limits={'P3': 2}, exclude_terms=[ACC]),
+                        dict(stage_limits={'P3': 4}, exclude_terms=[DIAGRAM])]
+        for n, (outer, inner) in enumerate([restrictions, restrictions[::-1]]):
+            folder = self.root/f'groups{n}'
+            request = spec(group('练习', 1, teaching_scope=inner, teaching=GOAL),
+                           teaching_scope=outer, allowed_topics=['P1','P3'], sort='year_desc')
+            lock = build_pack(self.db, request, folder)
+            self.assertEqual(lock['ordered_items'][0]['question_id'], ok)
+            plan = lock['resolved_spec']['groups'][0]['filters']['teaching_plan']
+            self.assertEqual((plan['limits'], set(plan['blocked'])), ({'P3': 2}, {ACC, DIAGRAM}))
+            for q in bad:
+                error = cli('--lock', folder/'pack_lock.json', '--swap', '1='+q,
+                            '--out', self.root/'swap', code='SWAP_INVALID')
+                self.assertEqual(error['invalid_positions'][0]['code'], 'OUT_OF_SCOPE')
+
+    def test_shared_manual_mock_lesson_and_adoption(self):
+        q, later = self.add(N2), self.add(N2, secondary=(N3,))
+        self.progress(['P3'])
+        parser = argparse.ArgumentParser()
+        scope_arguments(parser)
+        scope = selected_scope(parser.parse_args(['--teaching-scope', '{"stage_limits":{"P3":2}}']))
+        self.assertEqual(scope, {'teaching_scope': {'stage_limits': {'P3': 2}}})
+        gd = json.loads((Path(__file__).parent/'fixtures/gd_mock.json').read_text())
+        path = self.root/'mock.json'
+        path.write_text(json.dumps(dict(gd, student=STUDENT, pack_number='01', **scope)))
+        self.assertEqual(load_spec(path)['scope'], scope)
+        with self.assertRaises(ValueError):
+            load_spec(path, scope={'teaching_scope': {'stage_limits': {'P3': 4}}})
+        for template in ('practice', 'gd-mock', 'lesson'):
+            options = dict(theme='测试范围', student=STUDENT, pack_number='01', scope=scope,
+                           rendering=dict(template=template))
+            with self.assertRaises(pack_lock.PackError) as failure:
+                freeze_manual(self.db, [later], self.root/'bad', **options)
+            self.assertEqual(failure.exception.details['invalid_positions'][0]['code'], 'OUT_OF_SCOPE')
+            freeze_manual(self.db, [q], self.root/template, **options)
+        with self.db:
+            self.db.execute("""INSERT INTO question_concepts(question_id,concept_id,role,confidence)
+                               VALUES (?,?,'prereq','reviewed')""", (q, N3))
+        with patch('pack_audit.verify_layout_audit', return_value={'warnings': []}):
+            for template in ('practice', 'gd-mock', 'lesson'):
+                reject(self.db, self.root/template, 'OUT_OF_SCOPE')
 
     def test_unknown_and_empty_requests(self):
         self.add(N2)

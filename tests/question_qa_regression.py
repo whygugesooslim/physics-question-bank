@@ -1,9 +1,11 @@
 """Exercise selective physics reviews without consulting a deployed bank or delivery."""
 from contextlib import closing, redirect_stdout
 from copy import deepcopy
+from datetime import date, timedelta
 from io import StringIO
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -63,16 +65,139 @@ class Reviews(unittest.TestCase):
                                      semantic_meta=meta)
         return [r['id'] for r in rows], meta.get('question_qa', {}).get('examples', [])
 
+    def qa_cli(self, *args, status=0):
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(qa.main(list(map(str, args))), status, stdout.getvalue())
+        return json.loads(stdout.getvalue())
+
+    def test_before_write_backup_and_daily_restore(self):
+        q = self.add(1)
+        row = self.review(q, answer='wrong')
+        with patch('history_migration.backup_database', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                self.apply(row)
+        self.assertFalse(self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='question_qa'").fetchone())
+        folder = init_db.DB.parent/'history_backups'
+        with patch.object(init_db, 'DB', self.root/'not-the-database.sqlite3'):
+            self.apply(row)
+        first, = folder.glob('*.sqlite3')
+        with closing(sqlite3.connect(first)) as prior:
+            self.assertFalse(prior.execute("SELECT 1 FROM sqlite_schema WHERE name='question_qa'").fetchone())
+        with patch('history_migration.backup_database', side_effect=AssertionError('不应备份')):
+            self.assertEqual(self.apply(row), 0)
+            with self.assertRaises(ValueError):
+                self.apply(self.review(q, answer='invalid'))
+
+        class Tomorrow(date):
+            @classmethod
+            def today(cls):
+                return date.today() + timedelta(days=1)
+
+        with patch('history_migration.date', Tomorrow):
+            self.apply(self.review(q))
+        second, = set(folder.glob('*.sqlite3')) - {first}
+        with self.db:
+            self.db.execute('DROP TABLE question_qa')
+            self.db.execute("UPDATE students SET notes='保留现状'")
+        args = ('restore', '--file', second)
+        self.assertEqual(self.qa_cli(*args)['verdicts']['wrong'], 1)
+        self.assertFalse(qa._stored(self.db, [q]))
+        self.assertEqual(self.qa_cli(*args, '--apply')['changes'], 1)
+        self.assertEqual(self.search()[0], [])
+        self.assertEqual(self.db.execute('SELECT notes FROM students').fetchone()[0], '保留现状')
+        self.qa_cli('restore', '--file', first, '--apply', status=1)
+        self.qa_cli('restore', '--file', init_db.DB, '--apply', status=1)
+
+    def test_portable_reviews_and_stale_material(self):
+        q, r = self.add(1), self.add(2, image=True)
+        a, b, c = self.add(3), self.add(4), self.add(5, image=True)
+        ids = [q, r, a, b, c]
+        self.apply(self.review(q), self.review(r), self.review(a, answer='wrong'),
+                   self.review(b, solution='disputed'), self.review(c))
+        original = qa._stored(self.db, ids)
+        path = self.root/'reviews.json'
+        result = self.qa_cli('backup', '--out', path)
+        self.assertEqual(result['verdicts'], dict(ok=3, wrong=1, disputed=1))
+        self.assertEqual(result['units'], 10)
+        self.assertNotIn(STUDENT, path.read_text(encoding='utf-8'))
+        self.qa_cli('backup', '--out', path, status=1)
+        with self.db:
+            self.db.execute('DROP TABLE question_qa')
+        self.edit(q, parts=[dict(part_id='1', blocks=[paragraph('改写小问')])])
+        (self.root/'cards'/r/'assets/diagram.png').write_bytes(b'broken')
+        args = ('restore', '--file', path)
+        with patch('history_migration.backup_database', side_effect=AssertionError('预检不得备份')):
+            plan = self.qa_cli(*args)
+        self.assertFalse(plan['applied'])
+        self.assertEqual((plan['changes'], plan['stale'], plan['stale_ids']), (5, 2, [q, r]))
+        self.assertEqual(plan['unreadable_ids'], [r])
+        self.assertFalse(qa._stored(self.db, ids))
+        with patch('history_migration.backup_database', side_effect=OSError('disk full')):
+            self.qa_cli(*args, '--apply', status=1)
+        self.assertFalse(qa._stored(self.db, ids))
+        self.assertTrue(self.qa_cli(*args, '--apply')['applied'])
+        self.assertEqual(qa._stored(self.db, ids), original)
+        self.assertEqual(self.search()[0], [c])
+        with patch('history_migration.backup_database', side_effect=AssertionError('重复恢复不得备份')):
+            repeat = self.qa_cli(*args, '--apply')
+        self.assertEqual((repeat['changes'], repeat['unchanged'], repeat['stale']), (0, 5, 2))
+        self.assertEqual(qa.check_questions(self.db, [q])[q]['code'], 'QUESTION_MATERIAL_CHANGED')
+        (self.root/'cards'/c/'assets/diagram.png').unlink()
+        self.assertFalse(self.search()[0])
+        self.apply(self.review(q))
+        self.assertEqual(self.search()[0], [q])
+        self.edit(q, answer=[paragraph('后续改动')])
+        self.assertFalse(self.search()[0])
+
+    def test_restore_conflicts_and_atomicity(self):
+        q, r = self.add(1), self.add(2)
+        self.apply(self.review(q), self.review(r, answer='disputed'))
+        path = self.root/'backup.json'
+        self.qa_cli('backup', '--out', path)
+        raw = path.read_bytes()
+        args = ('restore', '--file', path, '--apply')
+        self.apply(self.review(r, answer='wrong'))
+        with self.db:
+            self.db.execute('DELETE FROM question_qa WHERE question_id=?', (q,))
+        before = qa._stored(self.db, [q, r])
+        with patch('history_migration.backup_database', side_effect=AssertionError('冲突不得写入')):
+            result = self.qa_cli(*args, status=2)
+            self.assertEqual(result['conflicts'][0]['code'], 'REVIEW_CONFLICT')
+            self.assertEqual(qa._stored(self.db, [q, r]), before)
+            missing = json.loads(raw)
+            item = missing['reviews'][1]
+            item['review']['question_id'] = 'Q' + 'a'*24
+            item['review_hash'] = pack_lock.digest(item['review'])
+            missing['sha256'] = pack_lock.digest(missing['reviews'])
+            path.write_text(json.dumps(missing))
+            self.assertEqual(self.qa_cli(*args, status=2)['conflicts'][0]['code'], 'MISSING_QUESTION')
+            corrupt = json.loads(raw)
+            corrupt['reviews'][0]['review']['reviewer'] = 'changed'
+            path.write_text(json.dumps(corrupt))
+            self.qa_cli(*args, status=1)
+            corrupt['sha256'] = pack_lock.digest(corrupt['reviews'])
+            path.write_text(json.dumps(corrupt))
+            self.qa_cli(*args, status=1)
+            duplicate = json.loads(raw)
+            duplicate['reviews'].append(duplicate['reviews'][0])
+            duplicate['sha256'] = pack_lock.digest(duplicate['reviews'])
+            path.write_text(json.dumps(duplicate))
+            self.qa_cli(*args, status=1)
+            self.assertEqual(qa._stored(self.db, [q, r]), before)
+        path.write_bytes(raw)
+        with self.db:
+            self.db.execute('DELETE FROM question_qa')
+            self.db.execute(f"""CREATE TRIGGER fault BEFORE INSERT ON question_qa
+                                WHEN NEW.question_id='{r}' BEGIN SELECT RAISE(ABORT,'fixture'); END""")
+        self.qa_cli(*args, status=1)
+        self.assertFalse(qa._stored(self.db, [q, r]))
+
     def test_workflow(self):
         q = self.add(1)
         path = self.root/'review.jsonl'
 
-        def run(*args, status=0):
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                self.assertEqual(qa.main(list(map(str, args))), status, stdout.getvalue())
-            return json.loads(stdout.getvalue())
-
+        run = self.qa_cli
         run('export', '--ids', q, '--out', path)
         row = self.review(q)
         self.assertEqual(json.loads(path.read_text())['material_hash'], row['material_hash'])

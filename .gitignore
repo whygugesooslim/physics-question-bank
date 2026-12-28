@@ -32,6 +32,8 @@
 !/tests/
 !/tests/*.py
 !/tests/fixtures/
+!/tests/fixtures/gd_mock.json
+!/tests/fixtures/lesson.json
 !/tests/fixtures/mathtype/
 !/tests/fixtures/mathtype/equality.bin
 !/tests/fixtures/mathtype/extension-102.bin

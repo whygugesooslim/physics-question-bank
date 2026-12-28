@@ -330,6 +330,48 @@ def check_shared_query(run, path):
                 raise AssertionError(f'accepted invalid spec: {bad!r}')
 
 
+def check_reviewed_paging(box):
+    """Exercise the current card and image checks on compact pages, including the skipped prefix."""
+    from contextlib import closing
+    from unittest.mock import patch
+    from pack_selection_regression import question
+    import query_bank
+    import question_qa as qa
+
+    with closing(sqlite3.connect(box/'db/compact.sqlite3')) as db:
+        db.executescript(SCHEMA)
+        db.execute(BANK_META)
+        db.execute("INSERT INTO bank_meta VALUES ('active_rubric_version',?)", (V2,))
+        ids = [question(db, box, i, 'same' if i >= 33 else str(i), image=i == 34, year=2000+i)
+               for i in range(1, 35)]
+        rows = [qa.review_template(db, ident) for ident in ids]
+        for row in rows:
+            row['reviewer'] = '回归测试'
+            for check in row['checks'].values():
+                check.update(conditions='ok', answer='ok', solution='ok', evidence='虚构题的条件和答案一致')
+        rows[-3]['checks']['common']['answer'] = 'wrong'
+        qa.apply_reviews(db, rows)
+
+        def page(*args):
+            opts = query_bank.parse_args(['--json', '--unique-family', '--sort', 'year_desc', *args])
+            return query_bank.query(db, opts)
+
+        with patch.object(qa, '_material', wraps=qa._material) as read:
+            assert page('-n', '1')[1][0]['id'] == ids[-1]
+            assert read.call_count == 1
+        asset = box/'cards'/ids[-1]/'assets/diagram.png'
+        asset.write_bytes(bytes(len(asset.read_bytes())))
+        total, full, _ = page('--with-meta', '-n', '40')
+        assert total == 32 and [r['id'] for r in full[:2]] == [ids[-2], ids[-4]]
+        assert page('-n', '1')[1] == full[:1]
+        assert page('-n', '3', '--offset', '1')[1] == full[1:4]
+        assert not page('--offset', '32')[1]
+        # With only 32 positive scores the two failures force a return to the lower-scored tail.
+        scores = {ident: float(i) for i, ident in enumerate(ids, 1) if i > 2}
+        with patch('build_semantic_index.semantic_scores', return_value=scores):
+            assert page('--semantic', '合力', '--offset', '29', '-n', '3')[1] == full[29:]
+
+
 def main():
     with TemporaryDirectory(prefix='physics-query-') as temporary:
         box = Path(temporary)
@@ -352,6 +394,7 @@ def main():
         check_query(run)
         check_backfill(run, path)
         check_shared_query(run, path)
+        check_reviewed_paging(box)
         for invalid in ('', '  ', '不存在的学生'):
             assert not run('query_bank', '--student', invalid, '--json', exit_code=2)
         with sqlite3.connect(path) as db:

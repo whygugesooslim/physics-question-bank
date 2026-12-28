@@ -284,6 +284,11 @@ def main():
         assert weak['dimensions']['insight']['2']['samples'] == 4
         assert {r['question_id'] for r in weak['unreviewed']} == {IDS['wrong'], IDS['partial']}
         assert [r['id'] for r in weak['recommendations']] == [IDS['next-a'], IDS['skill'], IDS['topic']]
+        expanded = cli('weakness', '--student', ALIAS, '--recommend', '--limit', '10')
+        assert [r['id'] for r in expanded['recommendations']] == [
+            IDS[name] for name in ('history-alt', 'wrong-alt', 'next-a', 'next-b', 'skill', 'topic')]
+        reuse = expanded['recommendation_context']['family_reuse']
+        assert reuse['second_pass'] and reuse['historical_count'] == 2 and reuse['repeated_count'] == 1
 
         with closing(sqlite3.connect(path)) as db, db:
             db.row_factory = sqlite3.Row
@@ -576,6 +581,8 @@ def verify_photo_notes(box, path, run, cli, pack, ingest):
     assert weak['query_conditions'][-1]['source'] == 'photo'
     selected = [row['id'] for row in weak['recommendations']]
     assert selected == [IDS['next-b'], IDS['topic']]
+    assert weak['recommendations'][0]['matched_concepts'] == ['fixture-photo-score']
+    assert weak['recommendations'][1]['matched_photo_concepts'] == ['fixture-photo']
     dump(box / 'photo-pack.json', dict(student=student, pack_number='照片强化', theme='合力',
                                       groups=[dict(id='practice', count=2, filters={'id': selected})]))
     pack('--spec', 'photo-pack.json', '--out', 'photo-pack')

@@ -220,8 +220,11 @@ def run(root):
         # Retaining the sibling as a candidate makes [B, sibling] feasible.
         representative = build(spec(group('left', 1, [a, b]), group('right', 1, [sibling])), 'representative')
         assert order(representative) == [b, sibling]
-        paged = build(spec(group('experiment', 2, question_types=['实验'])), 'paged')
+        # Keep all 106 candidates for allocation, but only hydrate the two selected rows.
+        with patch.object(check_pack.query_bank, 'hydrate_page', wraps=check_pack.query_bank.hydrate_page) as hydrate:
+            paged = build(spec(group('experiment', 2, question_types=['实验'])), 'paged')
         assert order(paged)[-1] == late and len(order(paged)) == 2
+        assert [row['id'] for call in hydrate.call_args_list for row in call.args[1]] == order(paged)
 
         shared = build(spec(group('left', 1, [a, sibling], year_min=2026),
                             group('right', 1, [a, sibling], year_min=2026)), 'shared', 'PACK_SHORTAGE')
@@ -361,7 +364,9 @@ def run(root):
         original['spec_hash'] = digest(original['resolved_spec'])
         original['lock_hash'] = lock_digest(original)
         old_path.write_text(json.dumps(original, ensure_ascii=False), encoding='utf-8')
-        rendered = draft('--lock', old_path)
+        # A test TMPDIR inside a deployed bank must never route a reprint to its live delivery.
+        with patch.object(build_exam, 'ROOT', root), patch.object(pack_lock, 'ROOT', root):
+            rendered = draft('--lock', old_path)
         assert (rendered['ids'], rendered['editions'], rendered['recorded']) == (
             result['ids'], result['editions'], False)
         for edition in build_exam.EXAM_EDITIONS.values():

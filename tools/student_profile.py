@@ -9,11 +9,11 @@ import json
 from pathlib import Path
 import sqlite3
 
-from check_pack import PackError, _history, allocate, family_reuse, practice_candidates, resolve_pack_scope
+from check_pack import PackError, _history, allocate, family_reuse, resolve_pack_scope
 from init_db import (DB, ROOT, config, connect, ensure_pack_schema, ensure_student_schema,
                      history_coverage, main_db_path, student_upgrade_needed)
 from pack_lock import read_json
-from query_bank import resolve_query_spec
+from query_bank import check_selected_questions, resolve_query_spec
 from student_events import StudentError, add_note, apply_event, record_rows, set_alias
 from student_performance import TITLE, mastery, photo_clues, primary_concept, progress_scope, resolve_existing_student
 from profile_rules import RATED_SQL, get_active_rubric_version
@@ -171,7 +171,24 @@ def recommendations(db, student, conditions, limit, version, history_policy):
     concept_order = {ident: index for index, ident in enumerate(concepts)}
     photo_order = {ident: index for index, ident in enumerate(photo_concepts)}
     query = resolve_query_spec(scope, rubric_version=version, conn=db)
-    available, _ = practice_candidates(db, query, used)
+    # Only load details for possible matches. The shared query still checks eligibility,
+    # and primary_concept below decides which links count as evidence.
+    possible = set()
+    if (concepts or photo_concepts) and db.execute('PRAGMA table_info(question_concepts)').fetchone():
+        possible.update(row[0] for row in db.execute("""
+            SELECT question_id FROM question_concepts
+            WHERE role='primary' AND concept_id IN (SELECT value FROM json_each(?))
+        """, (json.dumps(concepts + photo_concepts),)))
+    if topics:
+        possible.update(row[0] for row in db.execute("""
+            SELECT id FROM questions WHERE topic_code IN (SELECT value FROM json_each(?))
+        """, (json.dumps(sorted(topics)),)))
+    if skills:
+        possible.update(row[0] for row in db.execute("""
+            SELECT question_id FROM question_profiles WHERE part_id='' AND rubric_version=?
+            AND EXISTS (SELECT 1 FROM json_each(skill_tags_json) WHERE value IN (SELECT value FROM json_each(?)))
+        """, (version, json.dumps(sorted(skills)))))
+    available = check_selected_questions(db, query, sorted(possible - used))['items']
     ranked = []
     for row in available:
         tags = json.loads(row['skill_tags_json'] or '[]')

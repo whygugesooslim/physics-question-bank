@@ -1,0 +1,25 @@
+{
+  "title": "广东省高考物理模拟试卷",
+  "subtitle": "物理",
+  "single_choice": [
+    "Q010a4ed680babd7547dc5d73",
+    "Q25fcbeefdb2d67e0fada567f",
+    "Q004730a8259fcbd5a7f55bb4",
+    "Q02375ee654c91daa181f1914",
+    "Q014a653cd4c422acf54ba824",
+    "Q30ad5cfd1151fe48b6a88906",
+    "Q02c9064e29cc908be61335ab"
+  ],
+  "multiple_choice": [
+    "Q0d29e6efe9467b6c442cfd06",
+    "Q43f51a5ee4f930a199d73eb1",
+    "Q0661096cf48a3f7f9bf5ade8"
+  ],
+  "non_choice": [
+    {"id": "Q27ee33243298e482cb0ec2fa", "points": 7, "answer_space_cm": 3},
+    {"id": "Q0308f4ae159bf8b9f55e4749", "points": 9, "answer_space_cm": 3.5},
+    {"id": "Q06c4f3ca7342258fcd376e2a", "points": 10, "answer_space_cm": 4.5},
+    {"id": "Q2c127db528d004ffc1460dec", "points": 13, "answer_space_cm": 5},
+    {"id": "Q3abacb7b52a984e6fca29823", "points": 15, "answer_space_cm": 6}
+  ]
+}

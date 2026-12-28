@@ -26,7 +26,7 @@ from student_performance import progress_scope, resolve_existing_student
 
 
 EXCLUSIONS = {'exclude_topic', 'exclude_source', 'exclude_keyword'}
-SPEC_KEYS = {'schema_version', 'student', 'pack_number', 'theme', 'allowed_topics', 'up_to',
+SPEC_KEYS = {'schema_version', 'student', 'pack_number', 'theme', 'allowed_topics', 'up_to', 'teaching_scope',
              'scope_mode', 'history_policy', 'family_policy', 'seed', 'sort', 'exclude', 'groups',
              'answer_space_cm', 'kind', 'number'}
 MARGINALS = {'question_types', 'levels', 'question_type_counts', 'level_counts', 'type_counts',
@@ -53,12 +53,6 @@ def _text(value, label):
     return value
 
 
-def _explicit_topics(progress, requested):
-    # A teacher can fill gaps in the profile, but cannot override a recorded 未授.
-    denied = {row['topic_code'] for row in progress.get('progress', ()) if row['status'] == 'not_taught'}
-    return [topic for topic in requested if topic not in denied]
-
-
 def current_pack_topics(conn, spec):
     """Recheck swaps and adoption against current progress, bounded by the original lock."""
     allowed = spec.get('allowed_topics')
@@ -69,7 +63,7 @@ def current_pack_topics(conn, spec):
         return progress['allowed_topics']
     if spec.get('scope_basis', {}).get('source') == 'student_progress':
         return [topic for topic in allowed if topic in progress['allowed_topics']]
-    return _explicit_topics(progress, allowed)
+    return query_bank.explicit_topics(progress, allowed)
 
 
 def current_teaching_plan(group, allowed):
@@ -91,7 +85,7 @@ def resolve_pack_scope(conn, student, raw, *, rubric_version):
         _fail_spec('up_to 与 allowed_topics 的已授板块冲突')
     scope = progress_scope(conn, student)
     if supplied:
-        allowed, basis = _explicit_topics(scope, supplied[0]), {'source': 'explicit'}
+        allowed, basis = query_bank.explicit_topics(scope, supplied[0]), {'source': 'explicit'}
         if len(allowed) != len(supplied[0]):
             basis['not_taught'] = [topic for topic in supplied[0] if topic not in allowed]
             if not allowed:
@@ -142,6 +136,9 @@ def resolve_pack_spec(conn, raw, *, rubric_version):
     normalized = resolve(common | exclude)
     spec['exclude'] = {key: normalized[key] for key in sorted(exclude) if normalized.get(key)}
     spec['sort'] = normalized.get('sort', 'relevance')
+    if 'teaching_scope' in raw:
+        spec['teaching_scope'] = common['teaching_scope'] = raw['teaching_scope']
+        spec['scope_mode'] = common['scope_mode'] = 'strict'
     seen = set()
     for group in groups:
         _object(group, 'group', {'id', 'count', 'filters'})
@@ -154,6 +151,11 @@ def resolve_pack_spec(conn, raw, *, rubric_version):
         if filters.keys() & RESERVED_QUERY:
             _fail_spec(f'组 {ident} 含只适用于整包或普通查题的字段：{sorted(filters.keys() & RESERVED_QUERY)}')
         query = common | exclude | filters
+        if 'teaching_scope' in common and 'teaching_scope' in filters:
+            from teaching_scope import Curriculum
+
+            caps, blocked = Curriculum(conn).constraints(common['teaching_scope'], filters['teaching_scope'])
+            query['teaching_scope'] = dict(stage_limits=caps, exclude_terms=sorted(blocked))
         for key in EXCLUSIONS & exclude.keys() & filters.keys():
             entries = (exclude[key], filters[key])
             query[key] = [item for entry in entries for item in (entry if isinstance(entry, list) else [entry])]
@@ -250,16 +252,14 @@ def family_reuse(items, historical_families, opened):
                 repeated_families=within, repeated_count=sum(within.values()))
 
 
-def practice_candidates(conn, query, used):
-    result = query_bank.select_candidates(conn, query, paginate=False, choose_family_representative=False)
-    return [row for row in result['items'] if row['id'] not in used], result
-
-
 def _candidates(conn, groups, version, used):
     candidates, reports = {}, {}
     for group in groups:
         name = group['id']
-        candidates[name], result = practice_candidates(conn, _query(group, version), used)
+        # Keep every eligible edge for joint allocation. Only the winners need full rows.
+        result = query_bank.select_candidates(conn, _query(group, version), paginate=False,
+                                              choose_family_representative=False, identities_only=True)
+        candidates[name] = [row for row in result['items'] if row['id'] not in used]
         eligible = len(result['items'])
         reports[name] = dict(eligible=eligible, known_used=eligible - len(candidates[name]),
                              scope_summary=result.get('scope_summary') or {})
@@ -367,8 +367,9 @@ def build_pack(conn, raw_spec, out, *, today=None):
     assigned, opened = allocate(groups, candidates, family_history, family_policy=spec['family_policy'])
     if any(len(assigned[group['id']]) != group['count'] for group in groups):
         raise _shortage(spec, coverage, family_history, assigned, candidates, reports)
-    rows = {row['id']: row for group_rows in candidates.values() for row in group_rows}
-    selected = [(name, rows[ident]) for name, ids in assigned.items() for ident in ids]
+    positions = [(name, ident) for name, ids in assigned.items() for ident in ids]
+    selected = _check_positions(conn, spec, version, positions, used, family_history,
+                                error_code='PACK_SELECTION_INVALID')
     return _publish(conn, out, spec, version, selected, coverage, family_history, opened, today=today)
 
 
