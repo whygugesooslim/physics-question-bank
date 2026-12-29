@@ -61,6 +61,10 @@ class MathTypeConversion(unittest.TestCase):
         self.assertEqual(text(node.xpath('.//m:rad/m:deg',namespaces=NS)[0]),'3')
         self.assertEqual(node.xpath('.//m:dPr/m:begChr/@m:val',namespaces=NS),['('])
         self.assertEqual(node.xpath('.//m:d//m:sty/@m:val',namespaces=NS),['p','p','p'])
+        with self.assertRaisesRegex(Fallback, '根号覆盖空白'):
+            parse(template(10,0,slot(charset('['))))
+        with self.assertRaisesRegex(Fallback, '根号内末尾有等号'):
+            parse(template(10,0,slot(charset('x=')))+charset('5'))
 
     def test_equation_stack_and_matrix(self):
         pile = bytes([4,0,2,3])+slot(charset('x=1'))+slot(charset('y=2'))+b'\0'
@@ -143,6 +147,31 @@ class MathTypeConversion(unittest.TestCase):
         self.assertEqual(''.join(part for _,part in atoms),'λ≤3')
         stacked = MTEF(HEADER+slot(template(11,0,slot(charset('T')),slot(charset('4'))))+b'\0',11.5).convert()
         self.assertIsNone(linear_pdf_runs(parse_xml(stacked)))
+
+    def test_punctuation_only_objects_wrap_as_prose(self):
+        from unittest.mock import patch
+        from mathtype_omml import Conversion
+
+        def equation(body):
+            return dict(kind='omml', xml=etree.tostring(parse(body), encoding='unicode'))
+
+        doc = Document()
+        close = equation(charset(')；', 2))
+        image = dict(kind='image', conversion='ole_preview', path='assets/preview.png')
+        with TemporaryDirectory() as tmp, patch('build_exam.preview_conversion',
+                                                return_value=Conversion(close['xml'], None, 5)):
+            folder = Path(tmp).resolve()
+            (folder/'assets').mkdir()
+            (folder/image['path']).touch()
+            p = doc.add_paragraph()
+            write_runs(p, [equation(charset('(')), dict(kind='text', value='保留分数'), image], folder)
+            self.assertEqual(p.text, '(保留分数)；')
+            self.assertFalse(p._p.xpath('.//m:oMath|.//w:drawing'))
+            p = doc.add_paragraph()
+            write_runs(p, [dict(kind='text', value='代入'), equation(charset('m；')),
+                           equation(template(11, 0, slot(charset('(')), slot(charset(')'))))], folder)
+            self.assertEqual(len(p._p.xpath('./m:oMath')), 2)
+            self.assertTrue(p._p.xpath('.//m:f'))
 
     def test_only_ole_fallback_is_cropped_and_limited(self):
         with TemporaryDirectory() as temporary:

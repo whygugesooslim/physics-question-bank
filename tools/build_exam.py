@@ -178,6 +178,60 @@ def linear_pdf_runs(formula):
     return parts
 
 
+_INLINE_BODY = 'PhysicsInlineBody'
+_INLINE_TIGHT = 'PhysicsInlineTight'
+
+
+def _word_math_axis(doc, *, restore=False):
+    """Position editable mixed text as a unit. Leave existing formatting alone."""
+    spec = layout()
+    size = spec['sizes_pt']['body']
+    compact = spec['choice']['line_spacing']
+    section = doc.sections[-1]
+    width = (section.page_width-section.left_margin-section.right_margin)/12700
+    for node in doc.element.xpath('.//w:p[m:oMath and w:r/w:t]'):
+        p = Paragraph(node,doc)
+        style = p.style.style_id
+        fmt = p.paragraph_format
+        if restore:
+            # Only the two styles added below own a shift. Never strip original offsets.
+            if style in (_INLINE_BODY,_INLINE_TIGHT):
+                for item in node.xpath('./w:r/w:rPr/w:position'):
+                    item.getparent().remove(item)
+                fmt.line_spacing = compact if style==_INLINE_TIGHT else None
+                p.style = None
+            continue
+        if (style!='Normal' or fmt.line_spacing not in (None,compact)
+                or node.xpath('.//w:drawing|./w:r/w:rPr/w:vertAlign|./w:r/w:rPr/w:position')
+                or not re.search(r'[一-鿿]',p.text)):
+            continue
+        # Writer centers the whole equation frame. A fraction stacked above
+        # the main bar moves the mathematical axis in the opposite direction.
+        upper = node.xpath('.//m:num//m:f') and not node.xpath('.//m:den//m:f')
+        short = len(p.text)*size < width
+        # Word stores text position in half-points. Keep all prose on one baseline.
+        shift = -round(2*size/3) if upper else round(2*size*.20)
+        # Automatic leading grows with the shift even on plain continuation lines.
+        # A short stacked formula already determines most of the line height.
+        growth = abs(shift)/(2*size)
+        if short and not node.xpath('./m:oMath[not(m:f)]'):
+            growth = 0 if upper else growth/3
+        name = _INLINE_BODY if fmt.line_spacing is None else _INLINE_TIGHT
+        if name not in doc.styles:
+            tag = doc.styles.add_style(name,WD_STYLE_TYPE.PARAGRAPH)
+            tag.base_style = doc.styles['Normal']
+            tag.hidden = True
+        p.style = name
+        leading = (fmt.line_spacing or spec['paragraph']['line_spacing'])/(1+growth)
+        # Writer flips a lowered run above the fraction below single spacing.
+        fmt.line_spacing = max(1.0,leading) if shift<0 else leading
+        for run in p.runs:
+            if run.text:
+                item = OxmlElement('w:position')
+                item.set(qn('w:val'),str(shift))
+                run._r.get_or_add_rPr().insert_element_before(item,'w:sz','w:szCs','w:u')
+
+
 def prepare_pdf_sources(word, stage, editions):
     """Preserve editable OMML in the delivered DOCX and align linear PDF tokens."""
     pdf_source = stage/'pdf-source'
@@ -186,6 +240,7 @@ def prepare_pdf_sources(word, stage, editions):
     sizes = layout()['sizes_pt']
     for edition in editions:
         doc = Document(word/(edition+'.docx'))
+        _word_math_axis(doc,restore=True)
         for node in doc.element.xpath('.//w:p/m:oMath'):
             parts = linear_pdf_runs(node)
             if parts:
@@ -200,40 +255,59 @@ def prepare_pdf_sources(word, stage, editions):
         doc.save(pdf_source/(edition+'.docx'))
         names = {p.get('name') for p in doc.element.xpath('.//wp:docPr')
                  if p.get('name','').startswith(PREVIEW_PREFIX)}
-        if names:
+        if names or doc.element.xpath('.//w:p[m:oMath and w:r/w:t]'):
             previews[edition] = names
     return pdf_source, previews
 
 
-def align_odf_previews(source, output, expected):
-    """Adjust tagged as-character images in a private LibreOffice PDF source."""
+def align_odf_math(source, output, expected):
+    """Place inline Writer formulas by their own baseline, not their outer rectangle."""
     with ZipFile(source) as archive:
         root = etree.fromstring(archive.read('content.xml'))
         ns = root.nsmap
         def key(prefix, name):
             return f'{{{ns[prefix]}}}{name}'
         seen = set()
-        style_names = {}
         styles = {node.get(key('style','name')):node for node in root.xpath(
             '//office:automatic-styles/style:style',namespaces=ns)}
-        for frame in root.xpath('//draw:frame[draw:image]',namespaces=ns):
+        adjusted = {}
+        members = set(archive.namelist())
+        # Writer's BaseLine and SVG lengths use 1/100 mm and cm respectively.
+        # In the bundled faces the CJK optical axis sits about .08 em above the math axis.
+        spec = layout()
+        bundled = layout_font('chinese') == spec['fonts']['chinese']
+        lift = spec['sizes_pt']['body'] * 2.54/72 * .08 if bundled else 0
+        for frame in root.xpath('//draw:frame[draw:image or draw:object]',namespaces=ns):
             marker = frame.get(key('draw','name'))
-            if marker not in expected:
+            inline = frame.get(key('text','anchor-type'))=='as-char'
+            if marker in expected:
+                if marker in seen or not inline:
+                    raise ValueError(f'公式预览的 ODF 锚点异常：{marker}')
+                # Keep the original character anchor. A line-bottom anchor would drop
+                # the image to the deepest denominator on the same line.
+                seen.add(marker)
+            obj = frame.find(key('draw','object'))
+            if not inline or obj is None:
                 continue
-            if marker in seen or frame.get(key('text','anchor-type'))!='as-char':
-                raise ValueError(f'公式预览的 ODF 锚点异常：{marker}')
-            seen.add(marker)
+            path = obj.get(key('xlink','href'),'').removeprefix('./')+'/settings.xml'
+            if path not in members:
+                continue
+            info = etree.fromstring(archive.read(path))
+            baseline = info.findtext('.//config:config-item[@config:name="BaseLine"]',namespaces=info.nsmap)
+            if not baseline or not baseline.isdigit() or not int(baseline):
+                continue
             old = frame.get(key('draw','style-name'))
-            if old not in style_names:
+            if old not in adjusted:
                 clone = deepcopy(styles[old])
-                name = 'PhysicsMathTypeBaseline'+str(len(style_names))
+                name = 'PhysicsMathAxis'+str(len(adjusted))
                 clone.set(key('style','name'),name)
                 props = clone.find(key('style','graphic-properties'))
-                props.set(key('style','vertical-pos'),'bottom')
-                props.set(key('style','vertical-rel'),'line')
+                props.set(key('style','vertical-pos'),'from-top')
+                props.set(key('style','vertical-rel'),'baseline')
                 styles[old].addnext(clone)
-                style_names[old] = name
-            frame.set(key('draw','style-name'),style_names[old])
+                adjusted[old] = name
+            frame.set(key('draw','style-name'),adjusted[old])
+            frame.set(key('svg','y'),f'{-int(baseline)/1000-lift:.5f}cm')
         if seen != expected:
             raise ValueError('LibreOffice 转换未保留全部 MathType 预览标记')
         with ZipFile(output,'w') as result:
@@ -286,11 +360,23 @@ def write_preview_fallback(p, source, width, inline):
     return True
 
 
+def _append_formula(p, node, prose):
+    # Some MathType objects consist solely of punctuation around a Chinese phrase.
+    # Let the word processor wrap those glyphs with their text. Never flatten math structures.
+    if prose and node.tag == qn('m:oMath') and all(r.tag == qn('m:r') for r in node):
+        text = ''.join(t.text or '' for r in node for t in r.findall(qn('m:t')))
+        if re.fullmatch(r'[()（）,，。；;：、？！]+', text):
+            p.add_run(text)
+            return
+    p._p.append(node)
+
+
 def write_runs(p, runs, folder, *, compact=False):
     spec = layout()
     sizes, image = spec['sizes_pt'], spec['image']
     inline = bool(p.text.strip()) or any(
         r['kind']=='omml' or r['kind']=='text' and r['value'].strip() for r in runs)
+    prose = any(r['kind'] == 'text' and re.search(r'[\u3400-\u9fff]', r['value']) for r in runs)
     for run in runs:
         kind = run['kind']
         if kind=='text':
@@ -307,7 +393,7 @@ def write_runs(p, runs, folder, *, compact=False):
                 if style.get('underline'):
                     written.underline = True
         elif kind=='omml':
-            p._p.append(render_math(run['xml']))
+            _append_formula(p, render_math(run['xml']), prose)
         elif kind=='image':
             source=(folder/run['path']).resolve(strict=True)
             if not source.is_relative_to(folder/'assets'):
@@ -322,7 +408,7 @@ def write_runs(p, runs, folder, *, compact=False):
             if run.get('conversion')=='ole_preview':
                 converted = preview_conversion(run,folder,sizes['inline_math'])
                 if converted.xml:
-                    p._p.append(parse_xml(converted.xml))
+                    _append_formula(p, parse_xml(converted.xml), prose)
                     continue
                 if inline and write_preview_fallback(p,source,args['width'],inline):
                     continue
@@ -350,7 +436,14 @@ def compact_text_line(p):
         p.paragraph_format.line_spacing = Pt(layout()['choice']['text_line_pt'])
 
 
-def write_blocks(parent, blocks, folder, prefix='', *, compact=False):
+def _choice_gap(match):
+    # A nonbreaking figure space is about half an em, or two ordinary spaces.
+    spaces = match[0].replace('\u3000', '    ')
+    return '\u2007' * ceil(len(spaces)/2)
+
+
+def write_blocks(parent, blocks, folder, prefix='', *, compact=False, choice_prompt=False):
+    compact = compact or choice_prompt
     if compact:
         blocks = [block for block in blocks if block['kind']!='paragraph' or
                   any(run['kind']!='text' or run['value'].strip() for run in block['runs'])]
@@ -380,10 +473,15 @@ def write_blocks(parent, blocks, folder, prefix='', *, compact=False):
         elif runs and all(r['kind']=='image' or r['kind']=='text' and not r['value'].strip() for r in runs):
             p.alignment=1
         write_runs(p,runs,folder,compact=compact)
+        if choice_prompt:
+            # Change only empty answer parentheses, leaving math, options and the source card intact.
+            for node in p._p.xpath('./w:r/w:t'):
+                node.text = re.sub(r'(?<=[（(])[ \u3000\u00a0]+(?=[）)])', _choice_gap, node.text or '')
         if compact:
             compact_text_line(p)
-        if index+1 < len(blocks) and blocks[index+1]['kind']=='table':
-            p.paragraph_format.keep_with_next=True
+        if index+1 < len(blocks) and (blocks[index+1]['kind']=='table' or
+                                      re.fullmatch(r'【(?:小问\d+详解|详解|分析)】', p.text.strip())):
+            p.paragraph_format.keep_with_next = True
 
 
 def short_option(option):
@@ -428,7 +526,8 @@ def write_options(doc, options, folder, *, compact):
 
 
 def paragraph_height(p, width):
-    pagination = layout()['pagination']
+    spec = layout()
+    pagination = spec['pagination']
     text = ''.join(p.xpath('.//w:t/text()|.//m:t/text()'))
     text_width = sum(pagination['body_char_pt'] if ord(c)>255 else pagination['ascii_char_pt']
                      for c in text)
@@ -440,10 +539,113 @@ def paragraph_height(p, width):
     tall_math = {qn('m:f'),qn('m:rad')}
     math = max((sum(node.tag in tall_math for node in formula.iter())
                 for formula in p.xpath('.//m:oMath')),default=0)
-    return lines*line+images+min(math,4)*9+2
+    after = spec['paragraph']['space_after_pt']
+    return lines*line+images+min(math,4)*9+after
 
 
-def keep_question(doc, heading, space_cm):
+def _standalone_figure(p):
+    return (p.tag==qn('w:p') and bool(p.xpath('.//w:drawing'))
+            and not p.xpath('.//w:t[normalize-space()]|.//m:oMath'))
+
+
+def _split_answer_tail(p, width):
+    """Writer can move a whole paragraph kept with the blank, even if it can wrap.
+    Move a short final clause with the blank. Never split math, pictures or words.
+    """
+    runs = p.xpath('./w:r[w:t]')
+    text = ''.join(run.text for run in runs)
+    line = max(1,int(width/layout()['pagination']['body_char_pt']))
+    cuts = []
+    for mark in re.finditer(r'[。；！？，]',text):
+        tail = text[mark.end():].strip()
+        if (2 <= len(tail) <= 3*line and
+                all(tail.count(a)==tail.count(b) for a,b in ('（）','()','【】','[]'))):
+            cuts.append((mark[0]!='，',mark.end()))
+    if cuts:
+        _, cut = max(cuts)
+    elif len(text)>3*line and re.fullmatch(r'[一-龥]+[。？！]?',text) and not p.xpath('.//w:drawing|.//m:oMath'):
+        # Unpunctuated Chinese prose: use a normal line boundary before the final line.
+        cut = (len(text)//line-1)*line
+    else:
+        return
+    for run in runs:
+        if cut > len(run.text):
+            cut -= len(run.text)
+            continue
+        if cut < len(run.text):
+            if len(run.xpath('./w:t'))!=1 or run.xpath('./*[not(self::w:t or self::w:rPr)]'):
+                return
+            rest = deepcopy(run)
+            run.text, rest.text = run.text[:cut], run.text[cut:]
+            run.addnext(rest)
+        tail = OxmlElement('w:p')
+        p.addnext(tail)
+        for item in list(run.itersiblings()):
+            tail.append(item)
+        return tail
+
+
+def _keep_answer_tail(doc, blocks, heights, width, room):
+    # A calculation may end in several diagrams. Reserve the blank first, then
+    # keep the final diagram with it and allow a break between consecutive figures.
+    figure = False
+    for block,height in zip(reversed(blocks),reversed(heights)):
+        if block.tag!=qn('w:p'):
+            break
+        p = Paragraph(block,doc)
+        if (p.text.strip() and not p.text.startswith('出处：')) or block.xpath('.//m:oMath'):
+            if height>room*2/3:
+                tail = _split_answer_tail(block,width)
+                if tail is not None:
+                    p.paragraph_format.keep_with_next = False
+                    p = Paragraph(tail,doc)
+            p.paragraph_format.keep_with_next = True
+            break
+        if height>room or figure and _standalone_figure(block):
+            p.paragraph_format.keep_with_next = False
+            break
+        p.paragraph_format.keep_with_next = True
+        figure = figure or _standalone_figure(block)
+        room -= height
+
+
+def _pair_end_figures(doc, blocks, heights, width, room):
+    """Center exactly two trailing drawings at their existing size when the row fits."""
+    i = len(blocks)-1
+    if blocks[i].xpath('./w:r/w:t[starts-with(.,"出处：")]'):
+        i -= 1
+    if i<3 or _standalone_figure(blocks[i-2]):
+        return
+    left, right = blocks[i-1:i+1]
+    if not all(_standalone_figure(p) and len(p.xpath('./w:r/w:drawing/wp:inline'))==1
+               and len(p.xpath('./w:r'))==1 and not any(name.startswith(PREVIEW_PREFIX)
+               for name in p.xpath('.//wp:docPr/@name')) for p in (left,right)):
+        return
+    text = ''.join(t for p in blocks[1:i-1] for t in p.xpath('.//w:t/text()'))
+    if re.search(r'上[、和与]?下|[上下](?:[面方]的?)?图|图的?[上下]方',text):
+        return
+    gap = '　　'
+    pictures = sum(int(p.xpath('.//wp:extent/@cx')[0])/12700 for p in (left,right))
+    # Writer can widen the two ideographic spaces. Allow two em for each.
+    if pictures+2*len(gap)*layout()['sizes_pt']['body']>width:
+        return
+    # Count the preceding unbroken block (e.g. a short question) before joining.
+    previous = blocks[0].getprevious()
+    while previous is not None and previous.tag==qn('w:p'):
+        room -= paragraph_height(previous,width)
+        previous = previous.getprevious()
+        if previous is None or not previous.xpath('./w:pPr/w:keepNext[not(@w:val="0")]'):
+            break
+    if sum(heights)-min(heights[i-1:i+1])>room:
+        return
+    Paragraph(left,doc).add_run(gap)
+    left.append(right.xpath('./w:r')[0])
+    right.getparent().remove(right)
+    del blocks[i]
+    heights[i-1] = max(heights[i-1],heights.pop(i))
+
+
+def keep_question(doc, heading, space_cm, *, pair_figures=False):
     spec = layout()
     section = doc.sections[-1]
     width = (section.page_width-section.left_margin-section.right_margin)/12700
@@ -451,29 +653,74 @@ def keep_question(doc, heading, space_cm):
         - spec['pagination']['page_reserve_pt']
     blocks = [p for p in (heading._p,*heading._p.itersiblings())
               if p.tag in (qn('w:p'),qn('w:tbl'))]
-    height = 0
+    heights = []
     for block in blocks:
         if block.tag == qn('w:p'):
-            height += paragraph_height(block,width)
-        else:
-            for row in block.xpath('./w:tr'):
-                cells = row.xpath('./w:tc')
-                row_height = max((sum(paragraph_height(p,width/max(len(cells),1))
-                                      for p in cell.xpath('.//w:p')) for cell in cells),default=0)+6
-                if row_height>budget:
-                    for node in row.xpath('./w:trPr/w:cantSplit'):
-                        node.getparent().remove(node)
-                height += row_height
-    whole = height<=budget
+            heights.append(paragraph_height(block,width))
+            continue
+        height = 0
+        for row in block.xpath('./w:tr'):
+            cells = row.xpath('./w:tc')
+            row_height = max((sum(paragraph_height(p,width/max(len(cells),1))
+                                  for p in cell.xpath('.//w:p')) for cell in cells),default=0)+6
+            if row_height>budget:
+                for node in row.xpath('./w:trPr/w:cantSplit'):
+                    node.getparent().remove(node)
+            height += row_height
+        heights.append(height)
+    space = (space_cm or 0)*72/2.54
+    if pair_figures:
+        _pair_end_figures(doc,blocks,heights,width,budget-space)
     if space_cm:
-        # Preserve the requested gap unless it alone makes the question exceed a page.
-        space = spec['answer_space']
-        room = budget-height if whole else budget*space['overflow_ratio']
-        space_cm = min(space_cm,max(0,room)*2.54/72)
-        if space_cm>=space['min_visible_cm']:
-            write_answer_space(doc,space_cm)
-            blocks.append(doc.element.body[-2])
-    if not whole:
+        # Break the question before sacrificing any of the requested working space.
+        write_answer_space(doc,space_cm)
+        blocks.append(doc.element.body[-2])
+        heights.append(space)
+    # Keeping a full page together can push every paragraph past a preceding title.
+    # Limit the chain to half a page, including short options and nearby figures.
+    limit = budget/2
+    if sum(heights)>limit:
+        heading.paragraph_format.keep_with_next = True
+        previous = None
+        group = 0
+        leading = True
+        intro = False
+        line = spec['pagination']['line_pt']+spec['paragraph']['space_after_pt']
+        for i,(block,height) in enumerate(zip(blocks,heights)):
+            if block.tag != qn('w:p'):
+                previous = None
+                continue
+            p = Paragraph(block,doc)
+            if height<=limit:
+                p.paragraph_format.keep_together = True
+            else:
+                p.paragraph_format.widow_control = True
+            text = p.text.strip()
+            first_part = intro and text.startswith(('（1）','(1)'))
+            intro = False
+            if leading and block is not heading._p:
+                # A short introductory label or attribution is not the start of the prompt.
+                leading = text.startswith('难度 ') or (
+                    height<=line
+                    and re.match(r'^(?:[^：:。！？]{1,8}[：:]|【.+】$|[（(].+[)）]$)',text))
+                # Keep a one-line introduction with the first part, within the same
+                # limit as its accompanying diagram. Later parts remain independent.
+                intro = not leading and height<=line
+                if leading and block is not blocks[-1]:
+                    p.paragraph_format.keep_with_next = True
+            option = re.match(r'[A-H][.．、]',text)
+            # Reserve space for a paired diagram before joining the preceding block.
+            paired = (option or first_part) and i+1<len(blocks) and _standalone_figure(blocks[i+1])
+            required = height + (heights[i+1] if paired else 0)
+            if (previous is not None and group+required<=limit and
+                    (option or first_part or text.startswith('出处：') or _standalone_figure(block))):
+                previous.paragraph_format.keep_with_next = True
+                group += height
+            else:
+                group = height
+            previous = p
+        if space_cm:
+            _keep_answer_tail(doc,blocks[1:-1],heights[1:-1],width,budget-space)
         return
     for i,block in enumerate(blocks):
         last = i==len(blocks)-1
@@ -526,6 +773,122 @@ def short_source(source, max_chars=26):
     return ' · '.join(part for part in parts if part).replace('  ', ' ')
 
 
+def _paper_title(title):
+    """Shorten the paper name without losing the exam at the end of a long filename."""
+    title = re.sub(r'^\d{1,3}[:：]\s*', '', title.strip())
+    title = re.sub(r'(\d{4})\s+届', r'\1届', title)
+    title = re.sub(r'（网络\s*收集版）$', '', title)
+    title = re.sub(r'^(20\d\d年)高考(广东卷)物理(?:高考)?真题$', r'\1高考\2', title)
+    title = re.sub(r'度?第([一二])学期', lambda m: '上学期' if m[1] == '一' else '下学期', title)
+    title = re.sub(r'物理(?:试卷|试题)?(?=[（(]|$)', '', title)
+    title = re.sub(r'([上下])学期(高[一二三])(?:年级)?', r'\2\1', title)
+    title = re.sub(r'(第[一二三四五六七八九十]+次月考)[（(](\d{1,2}月)[）)]', r'\2\1', title)
+    title = re.sub(r'第一次模拟考(?:试)?[（(]一模[）)]', '一模', title)
+    title = re.sub(r'\s+(?=[（(])', '', title)
+    title = re.sub(r'(期[中末])(?:考试|考|测试)(?=[（(]|$)', r'\1', title)
+    title = re.sub(r'(高[一二三])(?:年级)?([上下])学期', r'\1\2', title)
+    title = re.sub(r'^(20\d\d[年届])?广东省(?:[\u4e00-\u9fff]{2,3}市)?(?=广东)', r'\1', title)
+    title = re.sub(r'^(20\d\d[年届])?广东省', r'\1广东', title)
+    title = re.sub(r'(高[一二三])年级', r'\1', title)
+    # A list of participating schools often accounts for most of the line.
+    if len(title) > 23:
+        title = re.sub(r'(校(?:联考)?)[（(][^()（）]*[、，][^()（）]*[）)]', r'\1', title)
+        title = re.sub(r'[（(][^()（）]*、[^()（）]*[）)](?=[一二三四五六七八九十]+校)', '', title)
+    if len(title) > 23:
+        title = re.sub(r'[（(]([^()（）、]+)、[^()（）]+[）)](?=高[一二三])', r'\1等校', title)
+        title = re.sub(r'、[^()（）]+?(?:[（(]高中部[）)])?(?=(?:[一二三四五六七八九十]+校)?(?:联考|高[一二三]))',
+                       '等', title, count=1)
+        title = re.sub(r'高中部(?=等\d+校)', '', title)
+    # The year, when already in the title, need not be budgeted twice.
+    limit = 32 if re.search(r'20\d\d[年届]', title) else 27
+    if len(title) > limit:
+        title = title.replace('师范大学', '师大').replace('阶段性质量检测', '阶段检测')
+    if len(title) <= limit or sum(1 if c.isascii() else 2 for c in title) <= 2*limit:
+        return title
+    title = re.sub(r'（([^（）]+)）', r'\1', title)
+    if len(title) <= limit:
+        return title
+    grade = re.search(r'高[一二三]', title)
+    tail = title[grade.start():] if grade and 8 <= len(title) - grade.start() <= 16 else title[-13:]
+    return title[:limit-len(tail)-1] + '…' + tail
+
+
+# Only self-contained printed citations. A scan's manifest position is not the exam number.
+_PAPER_AREAS = (r'北京|天津|上海|重庆|河北|河南|山东|山西|陕西|江苏|浙江|安徽|湖北|湖南|广东|广西|江西|福建|'
+                r'贵州|云南|四川|辽宁|吉林|黑龙江|海南|青海|宁夏|甘肃|新疆|西藏|内蒙古|陕晋宁青|黑吉辽|'
+                r'东北三省一区|新?课标[ⅠⅡⅢ]?|全国[甲乙]')
+_PRINTED_NUMBER = r'\d{1,2}(?:[A-D]|-?[ⅠⅡⅢ])?(?:（\d+）|\(\d+\))?'
+_PRINTED_SOURCE = re.compile(
+    r'^\s*[（(【\[［]\s*((?:19|20)\d{2})年?\s*((?!届)[\u4e00-\u9fffⅠⅡⅢ]{2,10}(?:\s*\d{1,2}\s*月(?:选考)?)?)'
+    rf'\s*[,，]\s*({_PRINTED_NUMBER})(?:\s*[,，]\s*(\d{{1,2}}(?:\.\d+)?)\s*分)?\s*[）)】\]］]\s*')
+_PRINTED_PAPER = re.compile(
+    r'^\s*[（(【\[［]\s*((?=[^）)】\]］]{0,16}(?:19|20)\d{2})'
+    r'[\w ·、]{3,24}(?:[零一二三四五六七八九][模调联诊检测]|期[中末]|联考|月考|开学考|摸底考?|调研|诊断|'
+    r'适应性训练|适应考|模拟(?:预测)?|质[检监]|检测|测试|统考|考试|考题|卷|调考|阶段考|期初|模考|期末反馈|统练|质量监测|阶段冲刺)'
+    r'[一二三四五六七八九]?(?:改编|节选)?)'
+    r'(?:\s*[,，]\s*(\d{1,2}))?\s*[）)】\]］]\s*')
+_PRINTED_REGION = re.compile(
+    rf'^\s*[［\[]\s*({_PAPER_AREAS})\s*((?:19|20)\d{{2}})(年\d{{1,2}}月)?'
+    rf'\s*·\s*({_PRINTED_NUMBER})\s*[\]］]\s*')
+
+
+def source_heading(card):
+    """Return the visible credit and a render-only view of the stem."""
+    stem = card['stem']
+    src = card.get('source')
+    src = src if isinstance(src, dict) else {}
+    path = str(src.get('source_file') or '')
+    pool = src.get('pool')
+    scan = pool in ('03', '06', '07', '08') or '.json#' in path.lower()
+    year = str(src.get('year') or '')
+    region = str(src.get('region') or '').strip()
+    number = str(src.get('source_question_no') or '').strip()
+    # Only use a paper title, never a folder, a collection topic or its internal numbering.
+    name = ''
+    if not scan and pool != '05' and re.search(r'\.(?:docx?|pdf)$', path, re.I):
+        title = short_source({'source_file': path}, max_chars=len(path))
+        if (re.search(r'考|联测|月测|试|卷|校|中学|期末|期中|模|检测|调研', title)
+                and not re.search(r'专题|汇编|分类|题型|技巧|模型|解题|考点|教师|学生版|答案|解析|学案|教辅|同步训练|私有|内部|[_#【】]', title)):
+            if title.endswith('阶段性') and '阶段性考试' in path:
+                title += '考试'
+            name = _paper_title(title)
+
+    # Move only a self-contained citation. Keep the score and all question content.
+    if not name and pool != '05':
+        runs = stem[0].get('runs', []) if stem else []
+        text = runs[0]['value'] if runs and runs[0].get('kind') == 'text' else ''
+        citation = _PRINTED_PAPER.match(text) or _PRINTED_SOURCE.match(text) or _PRINTED_REGION.match(text)
+        if (citation and text[citation.end():].strip()
+                and not re.search(r'专题|题型|考点|解析|答案|教师|私有|_|进行|测量', citation[0])
+                and (citation.re is not _PRINTED_PAPER or
+                     re.search(rf'{_PAPER_AREAS}|校|中学|附中|[一二三四五六七八九]中|联考|省|市|区|县|卷|届|[一二三四]模', citation[1]))):
+            if citation.re is _PRINTED_SOURCE:
+                year, region, n, score = citation.groups()
+                if not score and not re.fullmatch(rf'(?:{_PAPER_AREAS})(?:单科|\s*\d{{1,2}}\s*月(?:选考)?)?', region):
+                    return '', stem
+                label = f'{year}年{region} · 第{n}题' + (f'（原题{score}分）' if score else '')
+            elif citation.re is _PRINTED_REGION:
+                region, year, month, n = citation.groups()
+                label = f"{year}{month or '年'}{region} · 第{n}题"
+            else:
+                label = citation[1] + (f' · 第{citation[2]}题' if citation[2] else '')
+            run = dict(runs[0], value=text[citation.end():])
+            return label, [dict(stem[0], runs=[run, *runs[1:]]), *stem[1:]]
+
+    year = year + '年' if re.fullmatch(r'(?:19|20)\d{2}', year) and year not in name else ''
+    region = region if region not in name and len(region) <= 16 else ''
+    if not region and not name:
+        return '', stem
+    if pool == '05' and region.endswith(('单科', '理综')):
+        year += '高考'
+    label = ' · '.join(part for part in (year + region, name) if part)
+    if not label or re.search(r'[/\\#【】\x00-\x1f]|答案|解析|教学提示|\.json', label):
+        return '', stem
+    if (name or pool == '05') and re.fullmatch(r'\d{1,3}[A-D]?(?:[（(]\d+[）)]){0,2}', number):
+        label += f' · 第{number}题'
+    return label, stem
+
+
 def write_source(doc, card):
     source = card.get('source') or {}
     label = short_source(source)
@@ -542,39 +905,75 @@ def write_source(doc, card):
 
 
 def write_question(doc, card, folder, title, *, answer_space_cm=None, show_difficulty=False,
-                   show_source=False):
+                   show_source=True, source_below=False):
     choice = card['question_type'] in CHOICE_TYPES
     heading = doc.add_paragraph(title,style='Heading 2')
     if choice:
         compact_paragraph(heading).paragraph_format.space_before = \
             Pt(layout()['choice']['heading_space_before_pt'])
         compact_text_line(heading)
+    stem = card['stem']
+    if show_source:
+        label, stem = source_heading(card)
+        if label:
+            if card.get('adapted') is True:
+                label += '（改编）'
+            run = heading.add_run('　' + label)
+            run.bold = False
+            run.font.size = Pt(layout()['sizes_pt']['badge'])
+            run.font.color.rgb = RGBColor.from_string(layout()['colors']['badge'])
     if show_difficulty and 'difficulty' in card:
         write_difficulty(doc,card['difficulty'])
-    write_blocks(doc,card['stem'],folder,compact=choice)
+    write_blocks(doc,stem,folder,choice_prompt=choice)
     write_options(doc,card['options'],folder,compact=choice)
     for part in card['parts']:
-        write_blocks(doc,part['blocks'],folder,f"（{part['part_id']}）",compact=choice)
+        write_blocks(doc,part['blocks'],folder,f"（{part['part_id']}）",choice_prompt=choice)
         write_options(doc,part.get('options',[]),folder,compact=choice)
-    if show_source:
+    if source_below:
         write_source(doc,card)
-    keep_question(doc,heading,answer_space_cm if card['question_type']=='计算' else None)
+    calculation = card['question_type']=='计算'
+    keep_question(doc,heading,answer_space_cm if calculation else None,
+                  pair_figures=calculation and not card['parts'] and not card['options'])
 
 
 def write_answer(doc, card, folder):
     choice = card['question_type'] in CHOICE_TYPES
+    section = doc.sections[-1]
+    width = (section.page_width-section.left_margin-section.right_margin)/12700
     for label, key in (('【答案】','answer'), ('【解析】','solution')):
-        p=doc.add_paragraph()
+        heading = doc.add_paragraph()
         if choice:
-            compact_paragraph(p)
-            compact_text_line(p)
-        p.paragraph_format.keep_with_next=True
-        p.add_run(label).bold=True
+            compact_paragraph(heading)
+            compact_text_line(heading)
+        heading.paragraph_format.keep_with_next = True
+        heading.add_run(label).bold = True
         write_blocks(doc,card[key],folder,compact=choice)
+        # A short answer may cite its diagram before the last numbered line.
+        # Stop at a table, another figure, or three lines of text.
+        for figure in heading._p.itersiblings():
+            if not _standalone_figure(figure):
+                continue
+            room = 3*layout()['pagination']['line_pt']
+            captions = []
+            for block in figure.itersiblings(preceding=True):
+                if block is heading._p or block.tag!=qn('w:p'):
+                    break
+                caption = Paragraph(block,doc)
+                text = caption.text.strip()
+                room -= paragraph_height(block,width)
+                if not text or room<0:
+                    break
+                captions.append(caption)
+                if re.search(r'如图|见图|下图',text) or (key=='solution' and figure is doc.element.body[-2]):
+                    for item in captions:
+                        item.paragraph_format.keep_with_next = True
+                    break
+                if key=='solution':
+                    break
 
 
 def render_word(items, theme, path, answer, *, spaces=None, emitted=None, kind='刷题包',
-                number=None, today=None, warnings=None):
+                number=None, today=None, warnings=None, show_source=True):
     doc=Document()
     _,_,title,subtitle,notes = check_header(kind, theme, number, today=today)
     if warnings is not None:
@@ -583,7 +982,8 @@ def render_word(items, theme, path, answer, *, spaces=None, emitted=None, kind='
     gaps = resolve_spaces(None, len(items)) if spaces is None else spaces
     for n,(card,folder) in enumerate(items,1):
         write_question(doc,card,folder,f"第 {n} 题  {card['question_type']}",
-                       answer_space_cm=None if answer else gaps[n-1],show_difficulty=answer)
+                       answer_space_cm=None if answer else gaps[n-1],show_difficulty=answer,
+                       show_source=show_source)
         if answer:
             write_answer(doc,card,folder)
         if emitted is not None:
@@ -595,13 +995,6 @@ def render_word(items, theme, path, answer, *, spaces=None, emitted=None, kind='
 def write_answer_space(doc, height):
     if CALCULATION_SPACE not in doc.styles:
         doc.styles.add_style(CALCULATION_SPACE,WD_STYLE_TYPE.PARAGRAPH)
-    # Keep a prompt line with the blank, including any trailing diagram paragraphs.
-    previous = doc.element.body[-2]
-    while previous is not None and previous.tag == qn('w:p'):
-        Paragraph(previous,doc).paragraph_format.keep_with_next = True
-        if previous.xpath('.//w:t[normalize-space()]|.//m:oMath'):
-            break
-        previous = previous.getprevious()
     p = doc.add_paragraph(style=CALCULATION_SPACE)
     fmt = p.paragraph_format
     compact_paragraph(p)
@@ -612,12 +1005,13 @@ def write_answer_space(doc, height):
 def fit_inline_images(doc):
     """Clamp every picture to the configured figure height, including rounding overshoot."""
     height = Cm(layout()['image']['figure_max_height_cm'])
+    _word_math_axis(doc)
     for shape in doc.inline_shapes:
         fit_image(shape,height)
 
 
 def render_gd_mock(items, subtitle, points, spaces, path, answer, *, emitted=None,
-                   kind='模拟卷', number=None, today=None, warnings=None, show_source=False):
+                   kind='模拟卷', number=None, today=None, warnings=None, show_source=True, source_below=False):
     spec = layout()
     doc = Document()
     edition = '答案版' if answer else '学生版'
@@ -655,7 +1049,7 @@ def render_gd_mock(items, subtitle, points, spaces, path, answer, *, emitted=Non
             compact_paragraph(doc.add_paragraph(scoring)).paragraph_format.keep_with_next = True
         write_question(doc,card,folder,f'第 {n} 题（{score}分）',
                        answer_space_cm=None if answer else space,show_difficulty=answer,
-                       show_source=show_source and not answer)
+                       show_source=show_source, source_below=source_below and not answer)
         if answer:
             write_answer(doc,card,folder)
         if emitted is not None:
@@ -729,7 +1123,7 @@ def export_pdfs(soffice, stage, word, editions, *, audit=False):
                 original = originals/(e+'.odt')
                 if not original.is_file():
                     raise ValueError(f'公式预览 ODF 转换失败：{proc.stdout} {proc.stderr}')
-                align_odf_previews(original,adjusted/original.name,markers)
+                align_odf_math(original,adjusted/original.name,markers)
                 sources[e] = adjusted/original.name
         proc = convert('pdf',word,sources.values())
         if audit:
@@ -859,6 +1253,13 @@ def render_locked(path, snapshot, output, soffice, labels, render, *, directory,
                   files=audit['artifacts'],
                   editions={label: audit['checks'][role]['pdf'] for role, label in labels.items()})
     report['question_qa'] = pack_summary(lock)
+    try:
+        from selection_review import selection_review
+
+        report['selection_review'] = selection_review(lock, items)
+    except (ImportError, KeyError, ValueError, TypeError, AttributeError, IndexError) as exc:
+        # Optional evidence in old snapshots must not invalidate a published reprint.
+        report['selection_review'] = dict(status='unknown', reason=str(exc))
     if previous:
         report['previous'] = str(previous)
     if lock['student'] is not None:
@@ -887,8 +1288,12 @@ def render_exam_lock(path, output, soffice, *, today=None, new_draft=False, inpu
         structure_warnings, structure_report = check_paper(items, configuration['points'], scopes=scopes)
         naming.extend(structure_warnings)
 
+        # Original GD locks printed an optional student-only line after the question.
+        source_below = bool(configuration.get('show_source') and
+                            'source_snapshot' not in lock['ordered_items'][0])
+
         def render(items, path, teacher, emitted):
-            if configuration.get('show_source') and not teacher:
+            if source_below and not teacher:
                 sources = configuration.get('source_snapshot') or {}
                 items = [(dict(card, source=sources.get(card['id']) or card.get('source')), folder)
                          for card, folder in items]
@@ -897,7 +1302,8 @@ def render_exam_lock(path, output, soffice, *, today=None, new_draft=False, inpu
                            kind=kind,
                            number=number,
                            today=today, warnings=naming,
-                           show_source=bool(configuration.get('show_source')))
+                           show_source=bool(configuration.get('show_source')) and not source_below,
+                           source_below=source_below)
 
         def finalize(work, editions):
             for edition in editions.values():
@@ -923,10 +1329,11 @@ def render_exam_lock(path, output, soffice, *, today=None, new_draft=False, inpu
 
         def render(items, path, teacher, emitted):
             render_word(items, topic, path, teacher, spaces=spaces, emitted=emitted,
-                        kind=kind, number=number,
+                        kind=kind, number=number, show_source=configuration['show_source'],
                         today=today, warnings=naming)
 
-        configuration = dict(template='practice', spaces=spaces, number=number, kind=kind)
+        configuration = dict(template='practice', spaces=spaces, number=number, kind=kind,
+                             show_source=configuration.get('show_source', False))
         finalize = None
 
     directory = header_directory(kind, number, topic, today=today)
@@ -1009,6 +1416,7 @@ def main():
     ap.add_argument('--number')
     ap.add_argument('--theme', help='专题，2–12 字，写在卷头副标题')
     ap.add_argument('--kind', help=f'卷种，须在 {layout()["header"]["kinds"]} 内')
+    ap.add_argument('--hide-source', action='store_true', help='手选时隐藏题号后的出处，默认显示')
     ap.add_argument('--answer-space', action='append', default=[], metavar='位置=厘米',
                     help='手选时逐题指定计算题作答留白，可重复；未指定的题位用默认值')
     scope_arguments(ap)
@@ -1029,6 +1437,8 @@ def main():
     history_policy = args.history_policy
     if args.gd_mock is None and args.pack_number is not None:
         ap.error('--pack-number 仅适用于 --gd-mock')
+    if args.hide_source and args.ids is None:
+        ap.error('--hide-source 仅适用于 --ids，其他卷单请指定 show_source')
     if args.ids is None and (args.answer_space or any(v is not None for v in (args.number, args.theme, args.kind))):
         ap.error('卷号、专题、卷种和留白参数仅适用于 --ids，广东卷请在卷单中指定')
     if args.ids is None and args.gd_mock is None and (args.student is not None or scope.keys() - {'history_policy'}):
@@ -1063,7 +1473,7 @@ def main():
             spaces = parse_spaces(args.answer_space, len(args.ids))
             with TemporaryDirectory(prefix='exam-lock-') as temp:
                 path = freeze_draft(args.ids, Path(temp) / 'pack', spaces=spaces, kind=kind,
-                                    root=SAMPLE_ROOT if args.sample else None,
+                                    root=SAMPLE_ROOT if args.sample else None, show_source=not args.hide_source,
                                     theme=theme, student=student, pack_number=number, scope=scope)
                 result = render_exam_lock(path, args.output_dir, args.soffice, new_draft=True)
         print(json_line(result))

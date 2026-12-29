@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from importlib import metadata
 from io import BytesIO
 from pathlib import Path
+import re
 from statistics import median
 
 from pdfminer.pdfinterp import PDFPageInterpreter
@@ -111,11 +112,19 @@ def pdf_page_texts(source):
         return [page.extract_text() or '' for page in pages]
 
 
-def pdf_page_texts_and_images(source):
+def pdf_page_texts_and_images(source, *, footer=None):
+    """Optionally reject pages with neither body text nor an on-page figure."""
     with open_pdf_pages(source) as pages:
         texts = [page.extract_text() or '' for page in pages]
         images = sum(len(page.images) for page in pages)
-        return texts, images
+        empty = footer is not None and (not pages or any(
+            not re.sub(footer, '', text).strip() and not any(
+                img['width'] > 0 and img['height'] > 0 and _intersects_page(img, page.width, page.height)
+                for img in page.images)
+            for text, page in zip(texts, pages)))
+    if empty:
+        raise ValueError(f'{getattr(source, "name", "PDF")} 有空页')
+    return texts, images
 
 
 def _intersects_page(item, width, height):
@@ -159,6 +168,8 @@ def pdf_audit_pages(raw):
                 lines=lines,
                 line_items=line_items,
                 image_tops=image_tops,
+                boxes=[(float(b['x0']), float(b['top']), float(b['x1']), float(b['bottom']), b.get('text'))
+                       for b in (*raw_lines, *page.images)],
                 has_marks=has_marks,
             ))
     return records

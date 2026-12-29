@@ -10,6 +10,7 @@ from _test_setup import ROOT
 import card_store
 import init_db
 import merge_vision_cards as vision
+from ready_word import BROKEN_ROOT
 
 FIXTURE = ROOT/'tests/fixtures/vision'
 TEMPLATE = json.loads((FIXTURE/'mock_profiles_and_transcripts.jsonl').read_text(encoding='utf-8').splitlines()[0])
@@ -48,6 +49,22 @@ def exercise(db, root):
                 for table in ('questions', 'question_profiles', 'question_sources')]
 
     initial = snapshot()
+    # Replay the former converter's actual error, independent of the current parser.
+    candidate = submission('root', solution_paragraphs=[r'由 $\sqrt[3]{m}$ 得出。'])
+    original = vision.omml
+    with patch.object(vision, 'omml', side_effect=lambda raw, **kw:
+                      BROKEN_ROOT if raw == r'\sqrt[3]{m}' else original(raw, **kw)):
+        result, = run(db, candidate)
+    assert result['outcome'] == 'needs_review' and any('解析公式待核：根号' in issue for issue in result['issues'])
+    assert snapshot() == initial and not list((root/'cards').iterdir())
+    for lost in ('m', r'\sqrt{m}'):
+        with patch.object(vision, 'omml', side_effect=lambda raw, **kw:
+                          original(lost if raw == r'\sqrt[3]{m}' else raw, **kw)):
+            bad, = run(db, candidate)
+        assert bad['outcome'] == 'needs_review' and snapshot() == initial
+    card, *_ = vision.build_card(record('root'), [candidate], init_db.config(), FIXTURE/'scans', '4d-v2')
+    assert card['status'] == 'ready' and '<m:deg>' in card['solution'][0]['runs'][1]['xml']
+
     for row in (submission('pending', stem_paragraphs=['待补']),
                 submission('pending', stem_paragraphs=[], figure_crops=[]),
                 submission('pending', options=[dict(label='A', paragraphs=['待核']), *TEMPLATE['options'][1:]]),

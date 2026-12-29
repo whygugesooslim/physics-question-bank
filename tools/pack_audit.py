@@ -11,8 +11,8 @@ from tempfile import NamedTemporaryFile
 import docx
 from pdf_io import pdf_audit_pages, pdf_versions
 
-from card_content import figures, missing_figure_reference, prompt_blocks
-from layout import layout_digest
+from card_content import figures, formula_issues, missing_figure_reference, prompt_blocks
+from layout import layout, layout_digest
 from pack_lock import PackError, read_json
 
 
@@ -20,8 +20,10 @@ AUDIT_NAME = 'layout_audit.json'
 AUDIT_VERSION = 2
 ROLES = ('student', 'teacher')
 FORMATS = ('docx', 'pdf')
-QUESTION = re.compile(r'第\s*([0-9]+)\s*题\s*(单选|多选|实验|计算|填空|[（(]\s*[0-9]+\s*分\s*[）)])?'
-                      r'(?:\s*【(?:必讲|机动)】)?')
+# A source may follow the type or score. A bare question reference in prose is not a heading.
+QUESTION = re.compile(r'第\s*([0-9]+)\s*题(?:\s*(单选|多选|实验|计算|填空|[（(]\s*[0-9]+\s*分\s*[）)])'
+                      r'(?:\s*【(?:必讲|机动)】)?'
+                      r'(?:\s+[^【】\r\n]+)?)?')
 TEACHING_MARKERS = ('【答案】', '【解析】', '【教学提示】')
 DIFFICULTY = re.compile(r'难度\s+L[1-5]\s*｜\s*提取\s+\d+\s*·\s*破题\s+\d+\s*·\s*'
                         r'整合\s+\d+\s*·\s*执行\s+\d+(?:\s*｜.+)?')
@@ -55,11 +57,14 @@ def _question(line):
         return int(match[1]), suffix
 
 
-def _inspect_docx(raw, student, expected, hard, cards):
+def _inspect_docx(raw, student, expected, hard, cards, warn=None, *, practice_header=None):
     document = docx.Document(BytesIO(raw))
+    paragraphs = document.paragraphs
+    if practice_header is not None and len(paragraphs) >= 2 and paragraphs[0].style.style_id == 'Title':
+        practice_header.extend(p.text for p in paragraphs[:2])
     headings = []
     boundaries = {}
-    for paragraph in document.paragraphs:
+    for paragraph in paragraphs:
         line = paragraph.text.strip()
         heading = paragraph.style.style_id == 'Heading2'
         question = _question(line) if heading else None
@@ -70,7 +75,7 @@ def _inspect_docx(raw, student, expected, hard, cards):
             bold_label = line in TEACHING_MARKERS and any(run.bold for run in paragraph.runs)
             if (bold_label or DIFFICULTY.fullmatch(line) or
                     heading and (line in (*TEACHING_MARKERS, '本节总作战图') or
-                                 question is not None and line.endswith(('【必讲】', '【机动】')))):
+                                 any(marker in line for marker in ('【必讲】', '【机动】')))):
                 hard(f'学生稿出现教师专用段落「{line}」')
     numbers = [number for number, _ in headings]
     if numbers != expected:
@@ -78,13 +83,18 @@ def _inspect_docx(raw, student, expected, hard, cards):
     # Count placements (including table cells), not unique media files. Repeated images
     # share a DOCX relationship. Formula previews may also become native equations.
     actual = {n: Counter() for n in expected}
+    formula_checks = {n: Counter() for n in expected}
     position = None
     for element in document.element.body:
         position = boundaries.get(element, position)
         if position in actual:
             for ref in element.xpath('.//a:blip/@r:embed'):
                 actual[position][sha256(document.part.related_parts[ref].blob).hexdigest()] += 1
+            formula_checks[position].update(formula_issues(element))
     for n, card in enumerate(cards, 1):
+        if warn:
+            for issue, count in formula_checks[n].items():
+                warn(f'第 {n} 题 {card["id"]} 有 {count} 处{issue}，需核原式')
         required = Counter(r['sha256'] for r in figures(prompt_blocks(card)))
         teaching = Counter(r['sha256'] for r in figures(card['answer'] + card['solution']))
         if student:
@@ -98,7 +108,24 @@ def _inspect_docx(raw, student, expected, hard, cards):
     return headings, [item.total() for item in actual.values()]
 
 
-def _inspect_pdf(raw, edition, headings, word_images, student, hard, warn):
+def _isolated_tail(boxes):
+    """Flag a tiny continuation after a full line, not a freestanding answer or diagram."""
+    em = layout()['sizes_pt']['body']
+    for left, top, right, bottom, text in boxes:
+        if right-left > 3*em or not 0 < bottom-top <= 2*em:
+            continue
+        if text is not None and not re.fullmatch(r'[)），,。；;：！？、]+|[=±+−√0-9a-zα-ωμΩπ²³]+', text.strip()):
+            continue
+        # A fraction or an inline picture may have its own PDF box on a shared baseline.
+        if sum(t < bottom and b > top for _, t, _, b, _ in boxes) != 1:
+            continue
+        if any(s and abs(x-left) < 2*em and end-x >= 30*em and 0 <= top-b <= em
+               for x, _, end, b, s in boxes):
+            return True
+    return False
+
+
+def _inspect_pdf(raw, edition, headings, word_images, student, hard, warn, *, practice_header=None):
     footer = re.compile(rf'{re.escape(edition)}\s*·\s*第\s*[0-9]+\s*页')
     found = []
     images = 0
@@ -106,6 +133,9 @@ def _inspect_pdf(raw, edition, headings, word_images, student, hard, warn):
     current = None
     has_marks = False
     extraction_uncertain = False
+    first_question_page = 0
+    header_only = False
+    header_warning = None
     pdf_pages = pdf_audit_pages(raw)
     for page in pdf_pages:
         lines = page['lines']
@@ -122,11 +152,22 @@ def _inspect_pdf(raw, edition, headings, word_images, student, hard, warn):
             if is_image:
                 placements[current] += 1
             else:
+                if number == 1 and not first_question_page:
+                    first_question_page = page['number'] + 1
                 current = number
         images += page_images
         has_marks |= page['has_marks']
+        if page['number'] == 0 and practice_header and body and not page_images and page['has_marks']:
+            # Compare the actual title and subtitle, allowing PDF whitespace and line wrapping.
+            header_only = re.sub(r'\s+', '', ''.join(body)) == re.sub(r'\s+', '', ''.join(practice_header))
+        if _isolated_tail(page.get('boxes', ())):
+            warn(f'第 {page["number"] + 1} 页长行后有单独的标点、短公式或小图，请核对换行')
         if len(''.join(body)) < 30:
-            warn(f'第 {page["number"] + 1} 页文字稀少或为空，可能为留白或图形内容')
+            message = f'第 {page["number"] + 1} 页文字稀少或为空，可能为留白或图形内容'
+            if page['number'] == 0 and header_only:
+                header_warning = message
+            else:
+                warn(message)
         body_text = '\n'.join(body)
         if BAD_TEXT.search(body_text):
             extraction_uncertain = True
@@ -156,6 +197,11 @@ def _inspect_pdf(raw, edition, headings, word_images, student, hard, warn):
     else:
         heading_check = 'inconclusive'
         warn('PDF 文字层不足以核对完整题序，已检查 DOCX 整题标题与渲染记录')
+    if (header_only and first_question_page > 1 and not extraction_uncertain
+            and heading_check == 'matched' and numbers == list(range(1, len(word_images) + 1))):
+        header_warning = f'第 1 页仅有卷头，第 1 题从第 {first_question_page} 页开始，请核对首页分页'
+    if header_warning:
+        warn(header_warning)
     by_question = [placements[n] for n in range(1, len(word_images) + 1)]
     if images < sum(word_images):
         hard(f'PDF 仅显示 {images} 处图片，DOCX 有 {sum(word_images)} 处')
@@ -199,6 +245,7 @@ def write_layout_audit(directory, lock, editions, emitted, *, rendering=None, to
             audit['hard_failures'].append(f'{edition} 实际发题顺序应为 {ids}，实际为 {trace}')
         headings = []
         word_images = []
+        practice_header = [] if trace == ids and audit['rendering'].get('template') == 'practice' else None
         for kind in FORMATS:
             name = f'{edition}.{kind}'
 
@@ -212,12 +259,13 @@ def write_layout_audit(directory, lock, editions, emitted, *, rendering=None, to
                 raw = _file(directory, name).read_bytes()
                 artifacts[kind] = dict(file=name, sha256=sha256(raw).hexdigest())
                 if kind == 'docx':
-                    headings, word_images = _inspect_docx(raw, role == 'student', positions, hard, cards)
+                    headings, word_images = _inspect_docx(raw, role == 'student', positions, hard, cards, warn,
+                                                         practice_header=practice_header)
                     checks[kind] = dict(headings=[number for number, _ in headings],
                                         images_by_question=word_images)
                 else:
                     checks[kind] = _inspect_pdf(raw, edition.rsplit('_', 1)[-1], headings, word_images,
-                                                role == 'student', hard, warn)
+                                                role == 'student', hard, warn, practice_header=practice_header)
             except Exception as exc:
                 # DOCX/PDF parsers can raise several library-specific format exceptions.
                 hard(f'产物检查失败：{exc}')

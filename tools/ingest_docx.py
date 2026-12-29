@@ -102,6 +102,28 @@ def slice_runs(runs, start, stop=None):
     return result
 
 
+def raised_unit_stops(runs):
+    """Find a sentence stop styled as part of m/s² after equal styles coalesce."""
+    for i, run in enumerate(runs):
+        if (not i or run.get('style', {}).get('align') != 'superscript'
+                or run.get('value') not in ('2.', '2．', '2。')):
+            continue
+        prev = runs[i-1]
+        if (prev.get('style', {}).get('align')
+                or not re.search(r'(?<![A-Za-z])m/s$', prev.get('value', ''))):
+            continue
+        # Do not split a decimal, ellipsis or exponent continued in a different run.
+        tail = next((r for r in runs[i+1:] if r['kind'] != 'text' or r['value'].strip()), None)
+        if tail is None:
+            yield i, False
+        elif tail['kind'] == 'text' and not tail.get('style', {}).get('align'):
+            ch = tail['value'].lstrip()[0]
+            if ch in ',，':
+                yield i, True
+            elif ch in '(（' or '\u3400' <= ch <= '\u9fff':
+                yield i, False
+
+
 class Source:
     def __init__(self, archive, badges, convert_vectors=True, soffice=None):
         self.badge_types = badges
@@ -222,7 +244,7 @@ class Source:
         equation = bool(refs and (refs[0].get('ProgID') or '').startswith(('Equation.', 'MathType')))
         self.media_metrics['ole_total'] += int(equation)
         if equation and loaded:
-            from mathtype_omml import convert_bin, native_card_run
+            from mathtype_omml import REVIEW, convert_bin, native_card_run
 
             native = convert_bin(loaded[1])
             if native.xml:
@@ -230,6 +252,8 @@ class Source:
                 preview = self.relationship(images[0]) if len(images)==1 else None
                 source_key = digest(preview[1]) if preview else payload[0]['sha256']
                 return native_card_run(dict(semantic_key=source_key,original_assets=payload),native.xml)
+            if native.reason.startswith(REVIEW):
+                self.issues.append(native.reason)
             self.media_metrics['ole_native_fallback'] += 1
             self.media_metrics[f'ole_native_fallback: {native.reason}'] += 1
         if len(images) != 1:
@@ -294,6 +318,15 @@ class Source:
             for child in node:
                 walk(child,style)
         walk(element)
+        for i, ambiguous in reversed(list(raised_unit_stops(result))):
+            if ambiguous:
+                self.issues.append('单位上标末尾句点与正文逗号相邻，须核对标点')
+                continue
+            run = result[i]
+            stop = dict(kind='text', value=run['value'][-1])
+            if run['style'].get('underline'):
+                stop['style'] = dict(underline=True)
+            result[i:i+1] = [dict(run, value='2'), stop]
         return result
 
     def table(self, table):

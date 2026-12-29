@@ -42,7 +42,7 @@ def load_spec(path, *, student=None, pack_number=None, scope=None):
                 raise ValueError('个人广东卷须同时提供 student 和 pack_number，均为无首尾空白的非空字符串')
             binding[field] = value
         binding['scope'] = {field: raw[field] for field in SCOPE_FIELDS if field in raw}
-    show_source = raw.get('show_source', False)
+    show_source = raw.get('show_source', True)
     if type(show_source) is not bool:
         raise ValueError('show_source 须为布尔值')
     title = raw.get('title', '广东高考物理模拟卷')
@@ -110,10 +110,8 @@ def check_types(items):
 def review_pdf(path, points, answer):
     from pdf_io import pdf_page_texts_and_images
 
-    pages, images = pdf_page_texts_and_images(path)
     footer = r'(?m)^(?:学生版|答案版)\s*·\s*第\s*\d+\s*页[ \t]*$'
-    if not pages or any(not re.sub(footer,'',page).strip() for page in pages):
-        raise ValueError(f'{path.name} 有空页')
+    pages, images = pdf_page_texts_and_images(path, footer=footer)
     text = '\n'.join(pages)
     compact = re.sub(r'\s+', '', text)
     first = re.sub(r'\s+', '', pages[0])

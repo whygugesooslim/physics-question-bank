@@ -83,8 +83,10 @@ def mfrac(num, den, size=10.5):
     return f'<m:f><m:num>{num}</m:num><m:den>{den}</m:den></m:f>'
 
 
-def mrad(e, size=10.5):
+def mrad(e, size=10.5, *, degree=None):
     assert e
+    if degree is not None:
+        return f'<m:rad><m:deg>{degree}</m:deg><m:e>{e}</m:e></m:rad>'
     return (f'<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr>'
             f'<m:deg/><m:e>{e}</m:e></m:rad>')
 
@@ -99,12 +101,13 @@ _TOKEN = re.compile(r'\\[A-Za-z]+|\\.|\{|\}|\^|_|[-+=/<>|,;:]|[^{}\^_\\\-+=/<>|,
 
 
 def _unit(raw, size):
-    """正体单位/正文片段，允许尾部带 ^2 / ^{-1} 这类上标。"""
-    m = re.match(r'^(.*?)\^\{?([^{}]*)\}?$', raw, re.S)
-    if m and m.group(1):
-        return msup(mr(m.group(1), size, upright=True),
-                    mr(m.group(2), size, upright=True), size)
-    return mr(raw, size, upright=True)
+    """正体单位。单个尾部上标沿用原结构，复合单位逐个解析幂的作用域。"""
+    if '^' not in raw and '\\' not in raw:
+        return mr(raw, size, upright=True)
+    m = re.fullmatch(r'([^^{}\\]+)\^(?:\{([^{}\\^]+)\}|([+-]?\d+|[a-zA-Z]))', raw)
+    if m:
+        return msup(mr(m[1], size, upright=True), mr(m[2] or m[3], size, upright=True), size)
+    return _P(raw, size, strict=True, upright=True).seq()
 
 
 def _scripted_brackets(tokens):
@@ -121,6 +124,9 @@ def _scripted_brackets(tokens):
             if (opening, token) in (('(', ')'), ('[', ']')):
                 following = next((t for t in pieces[index+1:] if t.strip()), None)
                 if following in ('^', '_'):
+                    # 禁止将缺少被开方数的根指数误分组为带上下标的底数。
+                    if opening == '[' and next((t for t in reversed(output[:start]) if t.strip()), '') == r'\sqrt':
+                        raise ValueError('根指数后缺少被开方数')
                     output.insert(start, '{')
                     output.extend((token, '}'))
                     continue
@@ -129,11 +135,12 @@ def _scripted_brackets(tokens):
 
 
 class _P:
-    def __init__(self, s, size, strict=False):
+    def __init__(self, s, size, strict=False, *, upright=False):
         self.t = _TOKEN.findall(s)
         self.i = 0
         self.size = size
         self.strict = strict
+        self.upright = upright
         if strict:
             if ''.join(self.t) != s:
                 raise ValueError('公式含无法识别的字符')
@@ -163,9 +170,11 @@ class _P:
                 raise ValueError('公式分组未闭合或为空')
             self.next()
             return out
+        if self.strict and tok == r'\left':
+            return self._delim()
         if self.strict and not tok.startswith('\\') and len(tok) > 1:
             tok = tok.lstrip()
-            self.t[self.i:self.i+1] = [tok[0], tok[1:]]
+            self.t[self.i:self.i+1] = [tok[0]] + ([tok[1:]] if tok[1:] else [])
         return self.atom()
 
     def _take_chr(self):
@@ -189,7 +198,7 @@ class _P:
         return '' if ch == '.' else ch
 
     def _render(self, tokens):
-        sub = _P('', self.size, self.strict)
+        sub = _P('', self.size, self.strict, upright=self.upright)
         sub.t, sub.i = tokens, 0
         return sub.seq()
 
@@ -231,6 +240,26 @@ class _P:
                 depth -= 1
             inner.append(self.next())
 
+    def _radical(self):
+        # 根指数与被开方数使用同一语法，嵌套根式自行读完各自的方括号。
+        def check(xml, name):
+            text = re.sub(r'<[^>]*>', '', xml)
+            if not re.search(r'[^\s()[\]{}+\-−×÷·/=:;,±≤≥≠]', text.replace('&lt;', '').replace('&gt;', '')):
+                raise ValueError(f'{name}为空或缺少操作数，请用花括号分组')
+            return xml
+
+        while self.peek() is not None and not self.peek().strip():
+            self.next()
+        degree = None
+        if self.peek() == '[':
+            self.next()
+            degree = check(self.seq(stop=']'), '根指数')
+            if self.peek() != ']':
+                raise ValueError('根指数的方括号未闭合')
+            self.next()
+        body = check(self.group(), '被开方数')
+        return mrad(body, self.size, degree=degree)
+
     def atom(self):
         tok = self.next()
         if tok is None:
@@ -242,7 +271,7 @@ class _P:
                 b = self.group()
                 return mfrac(a, b, self.size)
             if cmd == 'sqrt':
-                return mrad(self.group(), self.size)
+                return self._radical()
             if cmd == 'overset':
                 mark, base = self.group(), self.group()
                 return f'<m:limUpp><m:e>{base}</m:e><m:lim>{mark}</m:lim></m:limUpp>'
@@ -280,7 +309,9 @@ class _P:
                 return mr(cmd, self.size, upright=True)
             raise ValueError(f'不支持的公式命令 \\{cmd}；请补充支持后再生成，不能把命令名印进试卷')
         # 普通文本片段
-        return mr(tok, self.size, upright=False)
+        if self.upright:
+            tok = tok.strip()
+        return mr(tok, self.size, upright=self.upright)
 
     def prescript(self):
         self.i += 2
@@ -361,7 +392,8 @@ class _P:
                 if not tok.strip():
                     self.next()
                     continue
-                if following in ('^', '_'):
+                # kg、mol 等单位整体作底数，不能只给末字母加上标。
+                if not self.upright and following in ('^', '_'):
                     plain = tok.rstrip()
                     if plain.endswith((')', ']')):
                         raise ValueError('带上下标的括号表达式请用花括号分组')
@@ -372,21 +404,30 @@ class _P:
         return ''.join(out)
 
 
-def omml(latex, size=10.5, *, strict=False):
-    """把 LaTeX 子集转成 <m:oMath>，供段落内联使用。"""
+def _math(latex, size, strict=False):
+    if re.search(r'(?<![\\A-Za-z])mathrm\s*\{', latex):
+        raise ValueError(r'\mathrm 疑似缺少反斜杠，请核对原转写')
+    # 根式和复合单位所在公式的简写参数不得黏连。补写解析与入库共用严格分词。
+    if re.search(r'\\(?:sqrt(?![A-Za-z])|(?:mathrm|rm|text)\s*\{[^{}]*[\\^])', latex):
+        strict = True
     if strict:
         # A former TeX spacing idiom for °C should become a visible degree sign.
         latex = re.sub(r'(?:\\,)?\^\s*(?:\\circ|\{\\circ\})(?=\s*\\(?:mathrm|rm)\s*(?:\{C\}|C\b))',
                        '°', latex)
         latex = re.sub(r'\\mathord\{\}(?=[_^])', '{}', latex)
-    inner = _P(latex, size, strict).seq()
+    return _P(latex, size, strict).seq()
+
+
+def omml(latex, size=10.5, *, strict=False):
+    """把 LaTeX 子集转成 <m:oMath>，供段落内联使用。"""
+    inner = _math(latex, size, strict)
     return f'<m:oMath {M_NS}>{inner}</m:oMath>'
 
 
 def omml_para(latex, size=10.5):
     """独立成行的公式块：用 m:oMathPara 并强制左对齐
     （只设 w:pPr 的 jc 无效，WPS 会把纯公式段落自动居中）。"""
-    inner = _P(latex, size).seq()
+    inner = _math(latex, size)
     return (f'<m:oMathPara {M_NS}><m:oMathParaPr><m:jc m:val="left"/>'
             f'</m:oMathParaPr><m:oMath>{inner}</m:oMath></m:oMathPara>')
 

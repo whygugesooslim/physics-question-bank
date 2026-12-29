@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import eval_teaching_tasks as et
+from selection_review import selection_review
 
 
 def example(n=1):
@@ -361,6 +362,59 @@ class TeachingTasks(unittest.TestCase):
             bad.write_text('{"k":"safe","k":"other"}', encoding='utf-8')
             with self.assertRaises(ValueError):
                 et.load_json(bad)
+
+
+class SelectionReview(unittest.TestCase):
+    @staticmethod
+    def blocks(value):
+        return [dict(kind='paragraph', runs=[dict(kind='text', value=value)])]
+
+    def review(self, *examples):
+        ordered, items = [], []
+        for pos, ex in enumerate(examples, 1):
+            profile = dict(key_move=ex.get('move', ''), facts=ex.get('facts', ''), after_hint=ex.get('after', ''),
+                           math_load=ex.get('math', 0), skill_tags_json=json.dumps([ex.get('skill', '读图')]))
+            ordered.append(dict(position=pos, profile_snapshot=profile, scope_snapshot=ex.get('scope')))
+            parts = [dict(part_id='2', blocks=self.blocks(ex['part']))] if 'part' in ex else []
+            card = dict(question_type=ex.get('kind', '计算'), stem=self.blocks(ex.get('stem', '据图判断')),
+                        parts=parts, options=[dict(label='A', blocks=self.blocks('请用整体法分析'))],
+                        solution=self.blocks(ex.get('solution', '采用隔离法求解')))
+            items.append((card, None))
+        lock = dict(ordered_items=ordered)
+        original = deepcopy((lock, items))
+        result = selection_review(lock, iter(items))
+        self.assertEqual((lock, items), original)
+        return result
+
+    def test_overlap_needs_a_specific_move_and_keeps_extra_step_separate(self):
+        first = dict(move='由图像斜率确定速度方向。', after='区分正负')
+        other = dict(move='先画出两段切线', facts='图像斜率确定速度方向')
+        last = dict(move='利用图像斜率确定速度方向，再找转折点。', after='比较两段')
+        issue, = self.review(first, other, last)['hints']
+        self.assertEqual((issue['kind'], issue['positions']), ('similar_moves', [1, 3]))
+        self.assertEqual(issue['related'], [dict(position=2, key_move=other['move'])])
+        self.assertEqual([r['after_hint'] for r in issue['follow_up']], ['区分正负', '比较两段'])
+        self.assertFalse(self.review(first, other, dict(move='计算图像围成的面积'))['hints'])
+        self.assertFalse(self.review(first, dict(last, skill='画图'))['hints'])
+        self.assertFalse(self.review(*[dict(move='直接应用机械能守恒定律')] * 3)['hints'])
+
+    def test_student_method_only_and_bounded_excerpts(self):
+        self.assertFalse(self.review(dict(stem='下列说法正确的是'), dict(stem='禁止使用整体法。'))['hints'])
+        rows = self.review(dict(stem='几何（相似三角形）法　观察图形。'), dict(part='请用正交分解法求大小。'),
+                           dict(stem='试用动能定理求初速。'), dict(stem='整体法　某物体静止。'))
+        self.assertEqual([(h['unit'], h['quote']) for h in rows['hints']],
+                         [('题干', '几何（相似三角形）法'), ('第2问', '请用正交分解法')])
+        self.assertIn('指定方法', rows['hints'][0]['check'])
+        self.assertEqual(rows['omitted_positions'], {'method_given': [3, 4]})
+
+    def test_repeated_substitution_is_advisory(self):
+        worked = 'x=3×0.2=0.6，y=6÷3=2。'
+        found = self.review(dict(solution=worked, scope={'concept_topics': None}),
+                            dict(solution=worked, math=1), dict(solution=worked, kind='单选'),
+                            dict(solution='x=6÷3=2，x=6÷3=2，q=5×10−6=0.000005'),
+                            dict(stem=worked, scope={'concept_topics': [None, '旧板块']}))
+        issue, = found['hints']
+        self.assertEqual((issue['kind'], issue['positions'], issue['substitutions']), ('math_load', [1], 2))
 
 
 if __name__ == '__main__':

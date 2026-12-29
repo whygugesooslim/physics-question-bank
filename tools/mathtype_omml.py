@@ -10,12 +10,14 @@ import struct
 
 from lxml import etree
 
+from card_content import formula_issues
 from omml import M_NS, mr, mfrac, mrad, msub, msup, msubsup, mdelim
 
 FREE = 0xFFFFFFFF
 END = 0xFFFFFFFE
 SIGNATURE = bytes.fromhex('d0cf11e0a1b11ae1')
 MAX_BYTES = 8 * 1024 * 1024
+REVIEW = 'MathType 公式待核：'
 
 
 class Fallback(ValueError):
@@ -136,7 +138,7 @@ class Script:
 
 
 GREEK = frozenset('ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρςστυφχψωϑϕϖϵϱϰϝ')
-SYMBOLS = frozenset('±×÷·°′″‴−∓∗⋅∕√∞∑∏∫∮∂∇∥⊥∠≈≃≅≠≡≤≥≪≫∝∈∉⊂⊆∪∩∴∵→←↔↑↓⇒⇐⇌⟶⟵⌈⌉⌊⌋〈〉⟨⟩∣‖…⋯⋮⋱ΩΩ△ΔℏℓÅÅℰℱℋℝℤℕ℃℉‰§∼≌⊕⊗□○⊙≜∘∙⨯∀∃•、，。（）＜＞—＝：\xa0')
+SYMBOLS = frozenset('±×÷·°′″‴−∓∗⋅∕√∞∑∏∫∮∂∇∥⊥∠≈≃≅≠≡≤≥≪≫∝∈∉⊂⊆∪∩∴∵→←↔↑↓⇒⇐⇌⟶⟵⌈⌉⌊⌋〈〉⟨⟩∣‖…⋯⋮⋱ΩΩ△ΔℏℓÅÅℰℱℋℝℤℕ℃℉‰§∼≌⊕⊗□○⊙≜∘∙⨯∀∃•、，。；（）＜＞—＝：\xa0')
 # Microsoft/Adobe Symbol codes used by Equation Editor (MTEF 3).
 V3_SYMBOL = dict(zip('ABGDEZHQIKLMNXOPRSTUFCYWabgdezhqiklmnxoprVstufcyw',
                      'ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρςστυφχψω'))
@@ -507,7 +509,8 @@ class MTEF:
         math = self.slot(roots[0]) if isinstance(roots[0],Slot) else self.sequence(roots)
         require(math, 'MTEF empty equation')
         xml = f'<m:oMath {M_NS}>{math}</m:oMath>'
-        etree.fromstring(xml.encode())
+        if issue := next(formula_issues(etree.fromstring(xml.encode())), None):
+            raise Fallback(REVIEW + issue)
         return xml
 
 

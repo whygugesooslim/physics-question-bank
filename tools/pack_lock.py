@@ -9,7 +9,7 @@ from uuid import uuid4
 from card_store import CARD_ID, card_directory, provenance, read_card
 from card_content import asset_refs
 from init_db import ROOT, SAMPLE_ROOT
-from layout import header_directory, practice_number
+from layout import header_directory, layout, practice_number
 from profile_rules import DIMENSIONS, PROFILE_COLUMNS, validate_whole_profile
 
 
@@ -57,6 +57,10 @@ def lock_digest(lock):
         'position', 'question_id', 'group', 'part_id', 'family_id', 'profile_snapshot', 'scope_snapshot',
         'card_relpath', 'card_render_digest', 'asset_digests',
     )} for item in lock['ordered_items']]
+    # Optional on older locks. Per-question sources change on swap, unlike spec_hash.
+    for item, frozen in zip(lock['ordered_items'], core['ordered_items']):
+        if 'source_snapshot' in item:
+            frozen['source_snapshot'] = item['source_snapshot']
     core['family_reuse'] = {key: lock['family_reuse'][key] for key in (
         'historical_families', 'historical_count', 'repeated_families', 'repeated_count',
     )}
@@ -236,6 +240,8 @@ def publish_lock(out, spec, version, selected, coverage, family_reuse, *, db, ro
                 profile_snapshot=profile, scope_snapshot=scope, card_relpath=relpath,
                 card_render_digest=render_digest, asset_digests=assets,
             )
+            if 'source_snapshot' in row:
+                item['source_snapshot'] = row['source_snapshot'] or card.get('source') or {}
             freeze_review(db, item, card, plans[group], context)
             lock['ordered_items'].append(item)
         lock['lock_hash'] = lock_digest(lock)
@@ -291,5 +297,99 @@ def validated_snapshot(path):
         except (KeyError, OSError, TypeError, ValueError) as exc:
             raise PackError('SNAPSHOT_INVALID', f'第 {position} 题 {ident}：{exc}',
                             position=position, question_id=ident) from exc
+        if 'source_snapshot' in item:
+            card['source'] = item['source_snapshot']
         items.append((card | {'difficulty': item['profile_snapshot']}, card_file.parent))
     return lock, items
+
+
+def _revision_pages(path, lock):
+    """Page counts need audited artifacts. Missing or stale editions do not invalidate a lock."""
+    try:
+        from pack_audit import ROLES, verify_layout_audit
+
+        audit = verify_layout_audit(Path(path).resolve().parent, lock)
+        pages = {role: audit['checks'][role]['pdf']['pages'] for role in ROLES}
+        if not all(type(count) is int and count > 0 for count in pages.values()):
+            raise ValueError('版面审计缺少有效页数')
+    except (ImportError, KeyError, OSError, TypeError, ValueError) as exc:
+        return dict(status='unknown', reason=str(exc))
+    return dict(status='verified', pages=pages)
+
+
+def _revision_parameters(lock):
+    """Project the template's printed header and answer spaces, excluding teaching notes."""
+    config = lock['resolved_spec'].get('rendering') or {}
+    template = config.get('template', 'practice' if config else None)
+    number = lock.get('pack_number')
+    if template == 'practice':
+        number = practice_number(number, config.get('number'))
+        params = dict(kind=config.get('kind', '刷题包'), theme=lock.get('theme'), spaces=config.get('spaces'))
+    elif template == 'gd-mock':
+        number = config.get('number', number)
+        kind = '诊断卷' if (lock.get('theme') or '').endswith('诊断卷') else '模拟卷'
+        params = dict(kind=config.get('kind', kind), subtitle=config.get('subtitle'), points=config.get('points'),
+                      spaces=config.get('spaces'))
+    elif template == 'lesson':
+        spec = config.get('spec') or {}
+        if spec.get('number') is not None:
+            number = spec['number']
+        try:
+            items = [item for module in spec['modules'] for item in module['items']] + spec['homework']
+            default = layout()['answer_space']['default_cm']
+            spaces = [item.get('answer_space_cm', default) for item in items]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            spaces = None
+        params = dict(kind=spec.get('kind', '教案'), theme=spec.get('title'), spaces=spaces)
+    else:
+        return dict(template=None, kind=None, number=None, theme=None, spaces=None)
+    params['show_source'] = bool(config.get('show_source'))
+    # An omitted number prints no label. 05 and 5 print the same one.
+    label = str(number).strip()
+    return dict(template=template, number=int(label) if label.isdecimal() else '', **params)
+
+
+def _revision_prompt(card):
+    parts = [(part.get('part_id'), part.get('blocks'), part.get('options', [])) for part in card['parts']]
+    return card['question_type'], card['stem'], card['options'], parts
+
+
+def compare_packs(previous, current, reasons):
+    """Compare two (path, lock, items) snapshots by ID, independently of position."""
+    old_path, old_lock, old_items = previous
+    path, lock, items = current
+    old = {card['id']: (i, card) for i, (card, _) in enumerate(old_items, 1)}
+    new = {card['id']: (i, card) for i, (card, _) in enumerate(items, 1)}
+
+    def exclusive(source, other):
+        return [dict(position=i, question_id=q) for q, (i, _) in source.items() if q not in other]
+
+    unchanged, moves, changed = [], [], []
+    for ident, (position, card) in new.items():
+        if ident not in old:
+            continue
+        start, prior = old[ident]
+        location = {'question_id': ident, 'from': start, 'to': position}
+        if start == position:
+            unchanged.append(position)
+        else:
+            moves.append(location)
+        fields = []
+        if _revision_prompt(prior) != _revision_prompt(card):
+            fields.append('prompt')
+        fields.extend(key for key in ('answer', 'solution') if prior[key] != card[key])
+        if fields:
+            changed.append(dict(location, fields=fields))
+
+    before, after = _revision_parameters(old_lock), _revision_parameters(lock)
+    params = ('template', 'kind', 'number', 'theme', 'subtitle', 'spaces', 'points', 'show_source')
+    keys = [key for key in params if key in before or key in after]
+    unknown = [key for key in keys if before.get(key) is None or after.get(key) is None]
+    layout = dict(before=_revision_pages(old_path, old_lock), after=_revision_pages(path, lock),
+                  changed_parameters=[key for key in keys if key not in unknown and before[key] != after[key]])
+    if unknown:
+        layout['unknown_parameters'] = unknown
+    return dict(first_lock_hash=old_lock['lock_hash'], lock_hash=lock['lock_hash'],
+                reused_count=len(unchanged) + len(moves), unchanged_positions=unchanged, moves=moves,
+                removed=exclusive(old, new), added=exclusive(new, old), changed=changed, layout=layout,
+                reasons=reasons or [dict(kind='未知')])

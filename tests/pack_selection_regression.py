@@ -101,6 +101,61 @@ def cli(*args, code='OK'):
     return result
 
 
+def check_revision(conn, root, a, b, extra):
+    """Keep moves, changes to retained cards and explicit new requests separate."""
+    first, last = root / 'first', root / 'last'
+    check_pack.freeze_manual(conn, [a, b], first, theme='改稿对照', pack_number='练习05')
+    originals = {}
+    for ident, keys in ((a, ['stem', 'solution']), (b, ['answer'])):
+        path = root / 'cards' / ident / 'card.json'
+        originals[path] = path.read_bytes()
+        card = json.loads(originals[path])
+        for key in keys:
+            card[key].append(paragraph('修订说明'))
+        path.write_text(json.dumps(card), encoding='utf-8')
+    check_pack.freeze_manual(conn, [b, a, extra], last, theme='修订专题', pack_number='练习06', spaces=4)
+    for path, raw in originals.items():
+        path.write_bytes(raw)
+    args = ('--lock', last / 'pack_lock.json', '--compare', first / 'pack_lock.json')
+    with patch.object(check_pack, 'connect', side_effect=AssertionError('改稿对照只读前后快照')):
+        report = cli(*args, '--revision-reason', '新增要求=教师追加一题',
+                     '--revision-reason', '原稿缺陷=原题缺条件')
+        revision = report['revision']
+        assert revision['reused_count'] == 2 and not revision['unchanged_positions']
+        assert [(m['from'], m['to']) for m in revision['moves']] == [(2, 1), (1, 2)]
+        assert revision['added'] == [dict(question_id=extra, position=3)] and not revision['removed']
+        assert [(m['question_id'], m['fields']) for m in revision['changed']] == [
+            (b, ['answer']), (a, ['prompt', 'solution'])]
+        assert revision['layout']['changed_parameters'] == ['number', 'theme', 'spaces']
+        assert revision['layout']['after']['status'] == 'unknown'
+        assert revision['reasons'] == [dict(kind='新增要求', evidence='教师追加一题'),
+                                       dict(kind='原稿缺陷', evidence='原题缺条件')]
+        lock, items = validated_snapshot(first / 'pack_lock.json')
+
+        def snapshot(lesson, **part):
+            config = {'rendering': dict(template='lesson', spec=lesson)} if lesson is not None else {}
+            question = dict(part_id='1', blocks=[paragraph('求位移')]) | part
+            pair = (dict(items[0][0], parts=[question]), items[0][1])
+            return first / 'pack_lock.json', dict(lock, resolved_spec=config), [pair, items[1]]
+
+        def lesson(space=4, homework=5, note='提示'):
+            row = dict(id=a, answer_space_cm=space, teaching=dict(intent=note))
+            return dict(title='课堂专题', modules=[dict(items=[row])], homework=[dict(id=b, answer_space_cm=homework)])
+
+        base = snapshot(lesson(), depends_on=[], max_points=1)
+        meta = snapshot(lesson(note='新提示'), depends_on=['0'], max_points=2, options=[])
+        same = pack_lock.compare_packs(base, meta, None)
+        assert not same['changed'] and not same['layout']['changed_parameters']
+        for spec in (lesson(space=6), lesson(homework=6)):
+            change = pack_lock.compare_packs(base, snapshot(spec, part_id='2'), None)
+            assert change['layout']['changed_parameters'] == ['spaces']
+            assert change['changed'][0]['fields'] == ['prompt']
+        for old in (None, {}):
+            assert 'spaces' in pack_lock.compare_packs(snapshot(old), base, None)['layout']['unknown_parameters']
+        (first / 'cards' / b / 'assets/diagram.png').write_bytes(b'changed')
+        assert cli(*args, code='SNAPSHOT_INVALID')['position'] == 2
+
+
 def check_delivery_routes(bank, delivery, root, draft, spec, result):
     """Check local delivery from a mounted bank, without using any live delivery path."""
     from shutil import copytree
@@ -161,7 +216,48 @@ def check_delivery_routes(bank, delivery, root, draft, spec, result):
     assert not missing.parent.exists()
 
 
+def check_source_headings():
+    # The scan's internal position can differ from the original exam number.
+    source = dict(pool='03', source_file='manifest.json#scan', source_question_no='15')
+    prompt = '（2020北京，13，3分）题干内容'
+    card = dict(stem=[paragraph(prompt)], source=source)
+    label, stem = build_exam.source_heading(card)
+    assert label == '2020年北京 · 第13题（原题3分）' and stem == [paragraph('题干内容')]
+    assert card['stem'] == [paragraph(prompt)]
+    card['stem'] = [paragraph('（2024届江苏部分地区调研，8）题干内容')]
+    assert build_exam.source_heading(card)[0] == '2024届江苏部分地区调研 · 第8题'
+    card['stem'] = [paragraph('（2024年）题干内容')]
+    assert build_exam.source_heading(card) == ('', card['stem'])
+    card['source'] = dict(pool='04', source_file='私有目录/综合检测 恒定电流 教师版.docx')
+    assert not build_exam.source_heading(card)[0]
+    card['source'].update(source_file='私有目录/广州中学高一期中物理试卷（解析版）.docx', year=2025,
+                          source_question_no='3')
+    assert build_exam.source_heading(card)[0] == '2025年 · 广州中学高一期中 · 第3题'
+    for term in ('上', '下'):
+        card['source'].update(region='广东', source_file=f'广东省广州市广东广雅中学2024-2025学年高一{term}学期期中物理试卷.docx')
+        assert build_exam.source_heading(card)[0] == f'2025年 · 广东广雅中学高一{term}期中 · 第3题'
+    card['source'].update(year=2026, source_file='2026年高考广东卷物理高考真题（网络 收集版）.docx')
+    assert build_exam.source_heading(card)[0] == '2026年高考广东卷 · 第3题'
+    card['source'].update(year=2025, source_file='广东省广州市甲中学下学期高二第二次月考（4月）.docx')
+    assert build_exam.source_heading(card)[0] == '2025年 · 广东广州市甲中学高二下4月第二次月考 · 第3题'
+    card['source'] = source
+    for prefix, expected in (
+            ('［浙江2025年6月·14（1）］', '2025年6月浙江 · 第14（1）题'),
+            ('［2022湖南，16(2)，8分］', '2022年湖南 · 第16(2)题（原题8分）'),
+            ('（2024届北京二中开学考，4）', '2024届北京二中开学考 · 第4题'),
+            ('（2024浙江1月，16-Ⅰ，7分）', '2024年浙江1月 · 第16-Ⅰ题（原题7分）'),
+            ('［河南南阳一中2026开学考］', '河南南阳一中2026开学考')):
+        card['stem'] = [paragraph(prefix + '原题内容')]
+        assert build_exam.source_heading(card) == (expected, [paragraph('原题内容')])
+        assert card['stem'][0] == paragraph(prefix + '原题内容')
+    for prompt in ('［动能2025·7］正文', '（2024年进行的测试）正文', '（2024年专题测试）正文',
+                   '［江苏2025·14］', '正文（2024年广东卷考题）'):
+        card['stem'] = [paragraph(prompt)]
+        assert build_exam.source_heading(card) == ('', card['stem'])
+
+
 def run(root):
+    check_source_headings()
     init_db.DB = root / 'bank.sqlite3'
     card_store.ROOT = root
     with closing(init_db.connect(create=True)) as conn:
@@ -209,9 +305,22 @@ def run(root):
         def order(lock):
             return [item['question_id'] for item in lock['ordered_items']]
 
+        check_revision(conn, root, a, b, replacement)
         wide = group('wide', 1, [a, b, replacement, outside, difficult, unverified], math_max=1)
         narrow = group('narrow', 1, [a])
         original = build(spec(wide, narrow), 'original')
+        assert original['resolved_spec']['rendering']['show_source']
+        assert original['ordered_items'][1]['source_snapshot']['year'] == 2026
+        hidden = build(spec(narrow, show_source=False), 'hidden')
+        assert 'source_snapshot' not in hidden['ordered_items'][0]
+        build(spec(narrow, show_source='false'), 'bad-source', 'SPEC_INVALID')
+        with conn:
+            conn.execute("INSERT INTO question_sources VALUES (?, '04', '匹配卷.docx', '9', 2023, '江苏', NULL, 3)",
+                         (a,))
+        match = build(spec(group('limited', 1, [a], pool=['04'])), 'matched-source')
+        assert match['ordered_items'][0]['source_snapshot']['source_question_no'] == '9'
+        match['ordered_items'][0]['source_snapshot']['region'] = '修改'
+        assert lock_digest(match) != match['lock_hash']
         # A ranks before the harder wide-only candidate, forcing a reassignment.
         greedy_wide = group('wide', 1, [a, difficult])
         assert order(build(spec(greedy_wide, narrow), 'greedy')) == [difficult, a]
@@ -358,6 +467,13 @@ def run(root):
         one_step, _ = validated_snapshot(result['lock'])
         assert one_step['ordered_items'] == original['ordered_items']
         assert result['ids'] == order(original) and result['recorded'] is False
+        for files in result['files'].values():
+            doc = Document(one_step_dir / files['docx']['file'])
+            sources = [p for p in doc.paragraphs if '2026年广东' in p.text]
+            assert len(sources) == 1 and sources[0].style.style_id == 'Heading2'
+            assert sources[0].text.startswith('第 2 题') and sources[0].runs[-1].text.startswith('　2026年广东')
+            pdf = ''.join(''.join(pdf_page_texts(one_step_dir / files['pdf']['file'])).split())
+            assert '2026年广东' in pdf and '出处' not in pdf
         assert Path(result['audit']).is_file()
         # A pre-number lock has only the original text ID, e.g. 练习05.
         original['resolved_spec']['rendering'].pop('number')
@@ -369,6 +485,10 @@ def run(root):
             rendered = draft('--lock', old_path)
         assert (rendered['ids'], rendered['editions'], rendered['recorded']) == (
             result['ids'], result['editions'], False)
+        same = cli('--lock', old_path, '--compare', result['lock'])['revision']
+        assert same['layout']['before']['pages'] == same['layout']['after']['pages']
+        assert same['unchanged_positions'] == [1, 2] and not same['changed']
+        assert not same['layout']['changed_parameters']
         for edition in build_exam.EXAM_EDITIONS.values():
             word = f'{stem}_{edition}.docx'
             texts = [p.text for p in Document(one_step_dir/word).paragraphs]
@@ -455,7 +575,13 @@ def run(root):
         changed_card = json.loads(changed_card_path.read_text(encoding='utf-8'))
         changed_card.update(family_id='f1-revised', sources=[{'source_file': '补充出处.docx'}])
         changed_card_path.write_text(json.dumps(changed_card, ensure_ascii=False), encoding='utf-8')
-        new = read_lock(Path(swap(f'1={chosen}', 'OK')['lock']))
+        swapped = swap(f'1={chosen}', 'OK')
+        revision = swapped['revision']
+        assert revision['unchanged_positions'] == [2] and not revision['changed']
+        assert revision['removed'] == [dict(question_id=order(original)[0], position=1)]
+        assert revision['added'] == [dict(question_id=chosen, position=1)]
+        assert revision['reasons'] == [dict(kind='未知')]
+        new = read_lock(Path(swapped['lock']))
         assert order(new) == [chosen, a] and new['rubric_version'] == V1
         assert new['pack_id'] != original['pack_id'] and new['lock_hash'] != original['lock_hash']
         assert new['spec_hash'] == original['spec_hash'] == digest(original['resolved_spec'])

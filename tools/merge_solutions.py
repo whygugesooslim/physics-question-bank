@@ -9,9 +9,10 @@ from unicodedata import normalize
 from lxml import etree
 
 from answer_sections import choice_key
-from card_content import all_runs, block_text, has_content, has_prompt
+from card_content import (MATH_COMMAND, UNIT_MARKUP, all_runs, block_text, check_formula, has_content,
+                          has_prompt, prompt_blocks, run_groups)
 from card_store import install_revision, read_card
-from ingest_docx import paragraph, shape, xml
+from ingest_docx import paragraph, raised_unit_stops, shape, xml
 from init_db import connect, json_line
 from profile_rules import (ProfileError, get_active_rubric_version, get_whole_profiles,
                            require_active_rubric_version, validate_whole_profile)
@@ -74,6 +75,49 @@ def text_for(items):
     # Preserve superscripts and case, and normalize incidental Chinese punctuation and whitespace.
     text=normalize('NFC',text).translate(str.maketrans('（）［］：；，。－−＋＝％', '()[]:;,.--+=%'))
     return re.sub(r'\s+','',text).rstrip(';.')
+
+
+def formula_issue(card):
+    """Inspect only publishable content, including table cells and deferred inline math."""
+    for section, items in (('题面', prompt_blocks(card)), ('答案', card['answer']), ('解析', card['solution'])):
+        try:
+            for runs in run_groups(items):
+                if any(raised_unit_stops(runs)):
+                    raise ValueError('单位平方上标含句点，请核对原标点')
+                for i, run in enumerate(runs):
+                    if run['kind'] == 'omml':
+                        check_formula(xml(run['xml'].encode()))
+                    elif run['kind'] == 'text':
+                        value = run['value']
+                        if (section == '答案' and i+1 < len(runs) and runs[i+1]['kind'] == 'image'
+                                and re.fullmatch(r'\s*(?:[（(]\d+[）)])?\s*\\\s*', value)):
+                            raise ValueError('答案图前有孤立反斜线，请核对原图')
+                        if '$' in value or '\\' in value or 'mathrm' in value:
+                            _check_inline_math(value)
+        except (AssertionError, ValueError, etree.XMLSyntaxError, RecursionError) as exc:
+            return f'{section}公式待核：{exc or "公式参数无效"}'
+
+
+def _check_inline_math(value):
+    from omml import omml
+
+    parts = value.split('$')
+    for i, piece in enumerate(parts):
+        if i % 2 == 0 or i == len(parts)-1:
+            if MATH_COMMAND.search(piece) or UNIT_MARKUP.search(piece):
+                raise ValueError('公式命令须置于成对的美元符号内')
+            continue
+        if not re.search(r'[\\^_]', piece):
+            continue
+        # Check both strict intake syntax and the conversion used by add_rich when printing.
+        scripts = []
+        for strict in (True, False):
+            node = xml(omml(piece, strict=strict).encode())
+            check_formula(node, piece)
+            scripts.append([(s.tag, ''.join(''.join(s.itertext()).split())) for s in
+                            node.iter(f'{{{MATH_NS}}}sub', f'{{{MATH_NS}}}sup')])
+        if scripts[0] != scripts[1]:
+            raise ValueError('上下标在出稿时覆盖范围会改变，请用花括号标明范围')
 
 
 def compare_answer(card, derived):
@@ -170,6 +214,9 @@ def merge(db, submissions, version):
             outcome='already_has_solution'
         else:
             outcome=prepare_solution(card,submitted)
+            if outcome in ('ready','incomplete') and (issue := formula_issue(card)):
+                results.append(dict(question_id=ident, outcome='needs_review', issues=[issue]))
+                continue
             if outcome == 'ready':
                 try:
                     validate_whole_profile(profiles[ident], expected_version=version)

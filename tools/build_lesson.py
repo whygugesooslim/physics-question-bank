@@ -112,7 +112,9 @@ def load_spec(path):
 
 def validate_spec(spec):
     check_object(spec,'教案卷单',('title','grade','battle_plan','foundation','modules','homework'),
-                 ('duration_minutes','kind','number'))
+                 ('duration_minutes','kind','number','show_source'))
+    if type(spec.get('show_source', True)) is not bool:
+        raise ValueError('show_source 须为布尔值')
     for field in ('title','grade'):
         check_text(spec[field],field,plain=True)
     kind = spec.get('kind','教案')
@@ -246,7 +248,7 @@ def render_lesson(spec, items, path, *, teacher, emitted=None, number=None, toda
             write_question(doc,card,folder,title,
                            answer_space_cm=None if teacher else item.get(
                                'answer_space_cm', layout()['answer_space']['default_cm']),
-                           show_difficulty=teacher)
+                           show_difficulty=teacher, show_source=spec.get('show_source', True))
             if teacher:
                 write_answer(doc,card,folder)
                 if not homework:
@@ -258,10 +260,8 @@ def render_lesson(spec, items, path, *, teacher, emitted=None, number=None, toda
 
 
 def review_pdf(path, count, classroom, *, teacher):
-    pages, images = pdf_page_texts_and_images(path)
     footer = r'(?m)^(?:教师全本|学生全本)\s*·\s*第\s*\d+\s*页[ \t]*$'
-    if not pages or any(not re.sub(footer,'',page).strip() for page in pages):
-        raise ValueError(f'{path.name} 有空页')
+    pages, images = pdf_page_texts_and_images(path, footer=footer)
     text = '\n'.join(pages)
     range_pattern = re.compile(r'(?m)^[ \t]*第\s*(\d+)\s*题\s*(?:单选|多选|实验|计算|填空)')
     positions = list(range_pattern.finditer(text))
@@ -300,7 +300,8 @@ def render_lesson_lock(path, output, soffice, spec=None, *, today=None, new_draf
         rendering = lock['resolved_spec'].get('rendering', {})
         if rendering.get('template') != 'lesson':
             raise PackError('LESSON_SPEC_REQUIRED', '该锁没有教案结构，请同时指定 --spec')
-        spec = validate_spec(rendering['spec'])
+        # Locks issued before source headings keep their original appearance.
+        spec = dict(validate_spec(rendering['spec']), show_source=rendering.get('show_source', False))
     if lesson_ids(spec) != [card['id'] for card, _ in items]:
         raise PackError('LESSON_ORDER_MISMATCH', '教案卷单题目和顺序须与锁一致')
     for card, _ in items:
@@ -336,7 +337,8 @@ def build_lesson(path, output, soffice, student=None, no_record=False, *, number
         number = 'lesson-' + sha256(json_line([spec['title'], ids]).encode()).hexdigest()[:16]
     with TemporaryDirectory(prefix='lesson-lock-') as temp:
         lock = freeze_draft(ids, Path(temp) / 'pack', theme=spec['title'], student=student,
-                            pack_number=number or '', scope=scope, rendering=dict(template='lesson', spec=spec))
+                            pack_number=number or '', scope=scope, rendering=dict(
+                                template='lesson', spec=spec, show_source=spec.get('show_source', True)))
         return render_lesson_lock(lock, output, soffice, today=today, new_draft=True, input_spec=path)
 
 

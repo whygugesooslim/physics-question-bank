@@ -15,7 +15,8 @@ from init_db import ROOT, config, connect
 from merge_profiles import load_profiles
 from profile_rules import (PROFILE_COLUMNS, ProfileError, get_active_rubric_version,
                            require_active_rubric_version, validate_whole_profile)
-from merge_solutions import ANSWER_WARNINGS, MISSING_ISSUES, compare_answer, load_inputs, prepare_solution
+from merge_solutions import (ANSWER_WARNINGS, MISSING_ISSUES, compare_answer, formula_issue,
+                             load_inputs, prepare_solution)
 
 TOPIC_PENDING = '主板块待核'
 ATTACHABLE_ISSUES = MISSING_ISSUES | {TOPIC_PENDING}
@@ -102,6 +103,8 @@ def assess(card, topic, known_topics, submissions, profile, version):
             issues.add('补写解析未通过答案一致性校验')
     if not has_content(card['solution']):
         issues.add('解析缺失' if not card['solution'] else '解析为占位内容')
+    if issue := formula_issue(card):
+        issues.add(issue)
     try:
         validate_whole_profile(dict(zip(PROFILE_COLUMNS, profile)) if profile else None,
                                expected_version=version)

@@ -78,7 +78,7 @@ WORK=shards/packs/work_001
 ```
 
 - `query_bank.py` 默认仅筛 `ready` 题，同时传入 `--keyword` 与 `--skill` 时取并集。普通检索用 `--student` 同时排除已用或作答的同族题，并按已登记进度筛选，指定 `--id` 也一样。没有进度记录且未指定教学条件时仍可只做历史避重。`--unique-family` 使返回结果每族最多一题，也可单独使用。自然语言需求到查询参数的映射见 [AGENTS.md](../AGENTS.md)。
-- `--ids` 按给定顺序核验真实整题与当前已评级画像，并冻结题卡和素材。手选允许同题族的不同 ID，禁止重复 ID，报告同族复用；可用 `--kind` 指定受控卷种，用重复的 `--answer-space 位置=厘米` 指定计算题留白。带学生时检查用题、作答历史及已授范围。范围可用 `--up-to` 或重复的 `--allowed-topic` 明确提供，也可沿用档案中明确登记的已授集合。缺范围报 `SCOPE_REQUIRED`。省略 `--student` 可生成通用练习草稿。
+- `--ids` 按给定顺序核验真实整题与当前已评级画像，并冻结题卡和素材。手选允许同题族的不同 ID，禁止重复 ID，报告同族复用；可用 `--kind` 指定受控卷种，用 `--hide-source` 隐藏题头出处（默认显示），用重复的 `--answer-space 位置=厘米` 指定计算题留白。带学生时检查用题、作答历史及已授范围。范围可用 `--up-to` 或重复的 `--allowed-topic` 明确提供，也可沿用档案中明确登记的已授集合。缺范围报 `SCOPE_REQUIRED`。省略 `--student` 可生成通用练习草稿。
 - `check_pack.py --spec pack_spec.json --out "$WORK"` 可单独预检和冻结，也支持换题。`--spec` 出稿遇到转换失败时，可用已保存的锁通过 `--lock` 重新渲染。非空输出目录不可复用。
 - 草稿目录包含 `pack_lock.json`、`cards/` 素材快照、双版可编辑 Word、双版 PDF 和 `layout_audit.json`。省略 `--output-dir` 的手选刷题包放在 `交付/_出卷工作稿/<学生或通用>/<卷种>_<编号>_<生成日期>/`。草稿始终只读主库，`--no-record` 是兼容别名。
 - `--lock` 可接收手选锁或 `check_pack.py` 联合选题生成的锁。题序、画像与素材从快照读取。默认在锁旁更新双版与审计，也可用 `--output-dir` 导出到另一工作目录。不同锁需要独立工作目录。若手工改动 Word 或 PDF，原审计随即失效，可用同一锁重新渲染与审计。
@@ -150,9 +150,24 @@ WORK=shards/packs/work_001
 
 JSON 每题返回精简 `concepts` 和 `scope_status`。有进度条件且使用 `--with-meta` 时，`scope_summary` 按去重前候选题数统计模式放行数 `eligible`、已知超界数 `out_of_scope`、范围内未核全数 `unverified`。普通检索用 `best-effort` 时最后一项已计入放行数。启用教学筛选时，`out_of_scope` 还包含主练目标不符的题，`unverified` 只计待复核题。分页的 `total` 仍按去重选项统计。
 
+### 选题复核与改稿
+
+预检、换题、草稿工作报告和已有锁检查都可看 `selection_review`。每类最多展开两条线索，其余题位见 `omitted_positions`。先核对相近题的思路步骤和后续任务，保留有用的铺垫与对照；指定方法训练可以明示方法，独立选法时应隐去提示；若低计算负荷的题在原解中多次代入数值，回看实际计算步骤。这些提示供人工核对，保持原有选题和准入规则。
+
+```sh
+# 回看前稿。换题只指定需要更改的位置，NEW_WORK 为独立空目录
+"$PY" tools/check_pack.py --lock "$WORK/pack_lock.json"
+"$PY" tools/check_pack.py --lock "$WORK/pack_lock.json" --swap "3=$NEW_ID" --out "$NEW_WORK" \
+  --revision-reason '新增要求=把第3题改为独立选法练习'
+# 已有两稿时直接对照，先新后旧
+"$PY" tools/check_pack.py --lock "$NEW_WORK/pack_lock.json" --compare "$WORK/pack_lock.json"
+```
+
+`--swap` 自动返回 `revision`，与 `--compare` 一样按题目 ID 区分原位保留、调序、移出和换入，另列保留题的题面、答案、解析变化，以及能核实的版式参数和页数。两种命令都可重复附 `--revision-reason '新增要求=依据'` 或 `--revision-reason '原稿缺陷=依据'`，随本次工作报告返回。
+
 ### 题目核查
 
-日常卷单用 `check_pack.py --spec pack_spec.json --out "$WORK"` 预检并冻结到独立空目录，手选和广东模拟卷看草稿工作报告。`question_qa` 给出同版已审数 `checked`、未审数 `unreviewed` 和按题位列出的 `hints`。先看 `focus`，再看 `standard`。自动提示只安排核查顺序，不能证明物理正确。
+日常卷单用 `check_pack.py --spec pack_spec.json --out "$WORK"` 预检并冻结到独立空目录，手选和广东模拟卷看草稿工作报告。`question_qa` 给出同版已审数 `checked`、未审数 `unreviewed` 和按题位列出的 `hints`。先看 `focus`，再看 `standard`。自动提示只安排核查顺序，不能证明物理正确。按高中物理课堂评分标准审题，题干、题图和实测数据优先，未说明的条件按常用模型理解，题设、答案、解析分开判。
 
 ```sh
 "$PY" tools/question_qa.py export --ids Q00112233445566778899aabb --out review.jsonl
@@ -266,7 +281,7 @@ RUN=shards/family_v2/run_001
 "$PY" tools/build_lesson.py --lock "$OUT/pack_lock.json"
 ```
 
-- **广东模拟卷**：可选 `"show_source":true` 在学生版题下显示出处，默认关闭。冻结时保存出处，按锁重导出时沿用快照。`single_choice` 放 7 道单选 ID，`multiple_choice` 放 3 道多选 ID，`non_choice` 放 5 道实验、计算或填空对象（总分 54 分，默认 `7/9/10/13/15` 分，可通过 `points` 调整，也可用 `kind`、`number` 与 `answer_space_cm` 指定卷头和留白）。仅 `--gd-mock` 依据 [config/paper_structure.json](../config/paper_structure.json) 校验非选择题槽位（第 11、12 题为实验题，第 13–15 题为计算题且第 13 题模块在热学／光学／振动间随机轮换，不提供指定入口）、三层池化配比与单模块护栏（`P17` 实验题按锁中 `scope_snapshot` 所考学科计入对应模块），全部只告警不阻断并写入 `layout_audit.json` 与出稿结果的 `structure` 字段。
+- **广东模拟卷**：新刷题包、广东模拟卷和教案的双版默认在题头显示出处（需隐藏时在卷单顶层写 `"show_source": false`），冻结时保存出处，按锁重导出时沿用快照。`single_choice` 放 7 道单选 ID，`multiple_choice` 放 3 道多选 ID，`non_choice` 放 5 道实验、计算或填空对象（总分 54 分，默认 `7/9/10/13/15` 分，可通过 `points` 调整，也可用 `kind`、`number` 与 `answer_space_cm` 指定卷头和留白）。仅 `--gd-mock` 依据 [config/paper_structure.json](../config/paper_structure.json) 校验非选择题槽位（第 11、12 题为实验题，第 13–15 题为计算题且第 13 题模块在热学／光学／振动间随机轮换，不提供指定入口）、三层池化配比与单模块护栏（`P17` 实验题按锁中 `scope_snapshot` 所考学科计入对应模块），全部只告警不阻断并写入 `layout_audit.json` 与出稿结果的 `structure` 字段。
 - **个人广东卷**：须同时提供学生和记账包号（命令行 `--student` 与 `--pack-number`，或在卷单写 `"student"` 与 `"pack_number"`）。沿用档案已授集合，也可配合 `allowed_topics`、`up_to` 或 `teaching_scope`；严格排除已用、已答题及同族，历史不全时默认阻止正式采用。两项都省略时为通用卷。
 - **专题教案**：包含年级、时长、时间轴、基础要点、分模块课堂题（标注必讲/机动与教学提示）和课后作业；基础要点中的公式使用成对 `$...$`。
 - 两者均会校验卷单结构并冻结素材，输出双版 Word、PDF 和审计。广东模拟卷严格按题族去重，教案允许同题族的不同 ID 并报告复用，重复 ID 不放行。教案至少一个模块、每个教学单元至少一道题，题目数量和口诀按教学需要安排。计算题可通过 `answer_space_cm` 设置作答留白。省略 `--output-dir` 时默认输出到卷单或锁所在目录。`--gd-mock` 每次从主库核验固定题型和当前画像。专题教案可省略学生做通用草稿，也可带 `--student`、已授范围和可选的 `--number` 冻结。复用普通选题锁做教案时，同时传入题目与顺序一致的 `--spec` 以提供教案结构。

@@ -15,7 +15,7 @@ from gd_mock import check_slot as check_gd_slot
 import history_migration
 from init_db import connect, used_questions
 from layout import LayoutError, practice_number, resolve_spaces
-from pack_lock import (PackError, canonical_json, check_delivery_path, digest, lock_digest,
+from pack_lock import (PackError, canonical_json, check_delivery_path, compare_packs, digest, lock_digest,
                        publish_directory, publish_lock, read_json, validated_snapshot)
 from pack_publish import pack_guard
 from profile_rules import VERSIONS, ProfileError, get_active_rubric_version, get_whole_profiles, validate_whole_profile
@@ -28,7 +28,7 @@ from student_performance import progress_scope, resolve_existing_student
 EXCLUSIONS = {'exclude_topic', 'exclude_source', 'exclude_keyword'}
 SPEC_KEYS = {'schema_version', 'student', 'pack_number', 'theme', 'allowed_topics', 'up_to', 'teaching_scope',
              'scope_mode', 'history_policy', 'family_policy', 'seed', 'sort', 'exclude', 'groups',
-             'answer_space_cm', 'kind', 'number'}
+             'answer_space_cm', 'kind', 'number', 'show_source'}
 MARGINALS = {'question_types', 'levels', 'question_type_counts', 'level_counts', 'type_counts',
              'type_quotas', 'level_quotas', 'question_type_quotas', 'marginals', 'quotas'}
 RESERVED_QUERY = {'allowed_topics', 'allowed_topic', 'up_to', 'scope_mode', 'rubric_version',
@@ -168,7 +168,10 @@ def resolve_pack_spec(conn, raw, *, rubric_version):
         kind = raw.get('kind', '刷题包')
         if not isinstance(kind, str) or not kind.strip():
             _fail_spec('kind 须为非空字符串')
-        spec['rendering'] = dict(template='practice', kind=kind.strip(),
+        show_source = raw.get('show_source', True)
+        if type(show_source) is not bool:
+            _fail_spec('show_source 须为布尔值')
+        spec['rendering'] = dict(template='practice', kind=kind.strip(), show_source=show_source,
                                  number=practice_number(spec['pack_number'], raw.get('number')),
                                  spaces=resolve_spaces(raw.get('answer_space_cm'), sum(g['count'] for g in groups)))
     except LayoutError as exc:
@@ -317,19 +320,23 @@ def _shortage(spec, coverage, history_families, assigned, candidates, reports):
 
 def _publish(conn, out, spec, version, selected, coverage, history_families, opened=False, *, today=None):
     rendering = spec.get('rendering', {})
-    if rendering.get('template') == 'gd-mock' and rendering.get('show_source'):
-        # Keep the selected attribution in the hashed spec, including after a swap.
-        sources = {}
+    sources = {}
+    if rendering.get('show_source'):
+        # Freeze each question's attribution, not a filename supplied by the caller.
+        # A swap from an older GD lock must not reuse the previous question's source.
+        if 'source_snapshot' in rendering:
+            rendering = dict(rendering)
+            rendering.pop('source_snapshot')
+            spec = dict(spec, rendering=rendering)
         ids = [row['id'] for _, row in selected]
-        for ident, path, number, year, region in conn.execute("""
-                SELECT question_id, source_file, source_question_no, year, region
+        for ident, pool, path, number, year, region in conn.execute("""
+                SELECT question_id, pool, source_file, source_question_no, year, region
                 FROM question_sources WHERE question_id IN (SELECT value FROM json_each(?))
                 ORDER BY question_id, year IS NULL, region IS NULL, source_file IS NULL,
                          year DESC, source_file, source_position, pool
                 """, (canonical_json(ids),)):
-            sources.setdefault(ident, dict(source_file=path, source_question_no=number,
+            sources.setdefault(ident, dict(pool=pool, source_file=path, source_question_no=number,
                                            year=year, region=region))
-        spec = dict(spec, rendering=dict(rendering, source_snapshot=sources))
     concept_ids = sorted({item['id'] for _, row in selected for item in row['concepts']
                           if item['dimension'] == 'concept'})
     topics = {}
@@ -349,6 +356,9 @@ def _publish(conn, out, spec, version, selected, coverage, history_families, ope
         scope = dict(topic_code=row['topic_code'], scope_status=row['scope_status'],
                      required_topics=sorted(set(row['required_topics'])), concept_topics=basis,
                      allowed_topics=limits['allowed_topics'], scope_mode=limits['scope_mode'])
+        if rendering.get('show_source'):
+            matched = row.get('matched_sources')
+            row = dict(row, source_snapshot=matched[0] if matched else sources.get(row['id']))
         snapshots.append((group, row, scope))
     from card_store import ROOT as card_root
     from init_db import bank_root
@@ -455,7 +465,7 @@ def _check_positions(conn, spec, version, positions, used, historical_families, 
 
 
 def freeze_manual(conn, ids, out, *, theme, student=None, pack_number='', scope=None, rendering=None,
-                  family_policy='prefer_distinct', spaces=None, kind='刷题包'):
+                  family_policy='prefer_distinct', spaces=None, kind='刷题包', show_source=True):
     """Freeze explicit IDs in order, inside the caller's read transaction."""
     if not ids:
         _fail_spec('手选题单须至少有一题')
@@ -485,7 +495,7 @@ def freeze_manual(conn, ids, out, *, theme, student=None, pack_number='', scope=
         if not isinstance(kind, str) or not kind.strip():
             _fail_spec('kind 须为非空字符串')
         try:
-            rendering = dict(template='practice', kind=kind.strip(),
+            rendering = dict(template='practice', kind=kind.strip(), show_source=show_source,
                              spaces=resolve_spaces(spaces, len(ids)))
         except LayoutError as exc:
             _fail_spec(str(exc))
@@ -630,6 +640,23 @@ def _read_swaps(values):
     return swaps
 
 
+def _revision_reason(value):
+    kind, _, evidence = value.partition('=')
+    if kind not in ('新增要求', '原稿缺陷') or not evidence.strip():
+        raise argparse.ArgumentTypeError('请用 新增要求=依据 或 原稿缺陷=依据，原因不明时省略')
+    return dict(kind=kind, evidence=evidence.strip())
+
+
+def _published_items(out, lock):
+    # Only for this call's new output. publish_lock just checked and copied all assets.
+    items = []
+    for item in lock['ordered_items']:
+        path = out / item['card_relpath']
+        card = read_json(path) | {'difficulty': item['profile_snapshot']}
+        items.append((card, path.parent))
+    return items
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -640,10 +667,17 @@ def main(argv=None):
     parser.add_argument('--history-policy', choices=('strict', 'known-only'),
                         help='与 --spec 同用，覆盖规格中的历史策略')
     parser.add_argument('--swap', action='append', default=[], metavar='位置=题目ID')
+    parser.add_argument('--compare', type=Path, metavar='前稿锁', help='与 --lock 指定的新稿只读对照')
+    parser.add_argument('--revision-reason', action='append', type=_revision_reason, metavar='类别=依据',
+                        help='整轮改稿原因，可重复给出 新增要求=依据 或 原稿缺陷=依据；未提供则未知')
     parser.add_argument('--out', type=Path)
     args = parser.parse_args(argv)
     if args.swap and not args.lock:
         parser.error('--swap 须与 --lock 同用')
+    if args.compare and (not args.lock or args.swap):
+        parser.error('--compare 只与 --lock 新稿同用，--swap 自动对照换题前后')
+    if args.revision_reason and not (args.compare or args.swap):
+        parser.error('--revision-reason 须与 --compare 或 --swap 同用')
     if args.history_policy is not None and not args.spec:
         parser.error('--history-policy 须与 --spec 同用')
     if args.rubric_version and not args.import_legacy:
@@ -651,11 +685,16 @@ def main(argv=None):
     if bool(args.spec or args.swap or args.import_legacy) != bool(args.out):
         parser.error('选题、换题或转换须指定 --out，检查既有锁只需 --lock')
     try:
-        if args.lock:
+        previous = None
+        if args.compare:
+            previous = (args.compare, *validated_snapshot(args.compare))
+            lock, items = validated_snapshot(args.lock)
+        elif args.lock:
             with pack_guard(args.lock.resolve().parent):
-                lock, _ = validated_snapshot(args.lock)
+                lock, items = validated_snapshot(args.lock)
             if args.swap:
                 _swap_template(lock)  # Give offline archives the same guidance before opening a bank.
+                previous = (args.lock, lock, items)
         if args.import_legacy:
             lock = import_legacy(args.import_legacy, args.rubric_version, args.out)
         if args.spec or args.swap:
@@ -669,10 +708,20 @@ def main(argv=None):
                     lock = build_pack(conn, raw, args.out)
                 else:
                     lock = swap_pack(conn, lock, _read_swaps(args.swap), args.out)
+            items = _published_items(args.out.resolve(), lock)
         result = {key: lock[key] for key in ('pack_id', 'lock_hash', 'rubric_version', 'family_reuse',
                                              'history_coverage', 'applied_relaxations')}
         result.update(code='OK', lock=str((args.out / 'pack_lock.json' if args.out else args.lock).resolve()),
                       question_count=len(lock['ordered_items']), question_qa=pack_summary(lock))
+        if previous:
+            result['revision'] = compare_packs(previous, (result['lock'], lock, items), args.revision_reason)
+        if not args.import_legacy:
+            try:
+                from selection_review import selection_review
+
+                result['selection_review'] = selection_review(lock, items)
+            except (ImportError, OSError, KeyError, ValueError, TypeError, AttributeError, IndexError) as exc:
+                result['selection_review'] = dict(status='unknown', reason=str(exc))
         if lock['student'] is not None and (lock['history_coverage']['status'] != 'complete'
                                             or lock['history_coverage']['policy'] == 'known-only'):
             result['history_note'] = '仅排除已知历史'

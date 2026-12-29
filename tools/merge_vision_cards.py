@@ -12,7 +12,8 @@ from lxml import etree
 from PIL import Image, ImageOps
 
 from answer_sections import choice_key
-from card_content import block_text, has_content, has_figures, has_prompt, missing_figure_reference
+from card_content import (UNIT_MARKUP, block_text, check_formula, has_content, has_figures, has_prompt,
+                          missing_figure_reference)
 from card_store import corrected_identities, card_directory, install_revision, read_card
 from ingest_docx import (answer_fingerprint, card_identity, copy_assets, digest, embedded_choice,
                          family_identity, has_family_version, insert_card, materialize_family,
@@ -59,6 +60,7 @@ def paragraph_runs(text):
                 raise ValueError('内联公式为空或过长')
             raw = omml(piece.strip(), size=11.5, strict=True)
             node = xml(raw.encode())
+            check_formula(node, piece)
             rendered = ''.join(node.xpath('.//*[local-name()="t"]/text()'))
             if not rendered.strip():
                 raise ValueError('OMML 公式无可见内容')
@@ -69,7 +71,7 @@ def paragraph_runs(text):
                     raise ValueError('OMML 公式参数无可见内容')
             runs.append(dict(kind='omml', xml=raw, text=rendered))
         elif piece:
-            if re.search(r'\\[A-Za-z]+|\\[\[(]', piece):
+            if re.search(r'\\[A-Za-z]+|\\[\[(]', piece) or UNIT_MARKUP.search(piece):
                 raise ValueError('发现未置于美元符号内的公式命令')
             runs.append(dict(kind='text', value=piece))
     return runs

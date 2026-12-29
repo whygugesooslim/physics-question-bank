@@ -335,6 +335,57 @@ class Reviews(unittest.TestCase):
         self.assertEqual(adopt_pack(fresh)['status'], 'already_adopted')
         self.assertEqual(self.db.execute('SELECT count(*) FROM student_history').fetchone()[0], 1)
 
+    def test_native_equation_hints_are_advisory(self):
+        from omml import omml
+
+        q = self.add(1)
+        parts = [dict(part_id=str(i), blocks=[paragraph('求对应的物理量')]) for i in (1, 2)]
+        for formula, text, expected in [
+            (r'\Delta U=U_{2}-V_{1}', 'ΔU=U2-V1', '量符'),
+            (r'F-m_{1}g=m_{2}\frac{v^{2}}{r}', 'F-m1g=m2v2r', '质量'),
+            (r'\Delta U=U_{2}-U_{1}', 'ΔU=U2-U1', None),
+            (r'F-m_{1}g=m_{1}\frac{v^{2}}{r}', 'F-m1g=m1v2r', None),
+            (r'\Delta U=U^{2}-V^{1}', 'ΔU=U2-V1', None),
+            (r'\Delta U=U_{2}-U_{1}', 'ΔU=U2-V1', None),
+        ]:
+            with self.subTest(formula=formula, text=text):
+                run = dict(kind='omml', xml=omml(formula, strict=True), text=text)
+                card = self.edit(q, parts=parts, solution=[paragraph('（2）由题意得'),
+                                                          dict(kind='paragraph', runs=[run])])
+                focus = [h for h in qa._hints(self.db, card) if h['priority'] == 'focus']
+                if expected:
+                    self.assertEqual([h['units'] for h in focus], [['2']])
+                    self.assertIn(expected, focus[0]['reason'])
+                else:
+                    self.assertFalse(focus)
+        self.edit(q, parts=[], solution=[paragraph('略去过程')], answer=[dict(kind='paragraph', runs=[
+            dict(kind='omml', xml=omml(r'\Delta x=x_{2}-y_{1}'), text='Δx=x2-y1')])])
+        draft = freeze_manual(self.db, [q], self.root/'draft', theme='测试')
+        self.assertIn('答案', qa.pack_summary(draft)['hints'][0]['reason'])
+        self.apply(self.review(q))
+        fresh = freeze_manual(self.db, [q], self.root/'fresh', theme='测试')
+        self.assertEqual(qa.pack_summary(fresh), dict(checked=1, unreviewed=0, hints=[]))
+
+    def test_compare_figures_and_starting_states(self):
+        q = self.add(1, image=True)
+        card = self.edit(q)
+        card['stem'][0]['runs'][0]['value'] = '粒子垂直进入匀强磁场。'
+        chart = deepcopy(card['stem'][0]['runs'][-1])
+        card['solution'] = [paragraph('根据左手定则确定轨迹圆心。'), dict(kind='paragraph', runs=[chart])]
+        self.assertIn('偏转侧', qa._hints(self.db, card)[0]['reason'])
+        chart['conversion'] = 'ole_preview'
+        self.assertFalse(qa._hints(self.db, card))
+        card['solution'] = [paragraph('根据气体状态方程计算。')]
+        for first, second, expected in [
+            ('将气体加热，求末温。', '若保持等温压缩，求压力。', True),
+            ('将气体加热，求末温。', '若恢复初态后等温压缩，求压力。', False),
+            ('若将气体加热，求末温。', '若保持等温压缩，求压力。', False),
+            ('气体温度保持不变。', '若保持等温压缩，求压力。', False),
+        ]:
+            card['parts'] = [dict(part_id=str(i), blocks=[paragraph(t)]) for i, t in enumerate((first, second), 1)]
+            self.assertEqual([h['units'] for h in qa._hints(self.db, card) if '等温' in h['reason']],
+                             [['1', '2']] if expected else [])
+
     def test_hints_and_legacy(self):
         lock = {'ordered_items': [{}, {'scope_snapshot': None}, {'scope_snapshot': {'question_qa': None}}]}
         self.assertEqual(qa.pack_summary(lock)['unreviewed'], 3)

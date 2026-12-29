@@ -8,7 +8,8 @@ import sqlite3
 import sys
 
 import card_store
-from card_content import block_text, has_content, has_prompt, missing_figure_reference, prompt_blocks
+from card_content import (all_runs, block_text, figures, has_content, has_prompt,
+                          missing_figure_reference, prompt_blocks)
 from concept_checks import substantive, unit_ids
 from init_db import bank_root, config, connect
 from pack_lock import PackError, _card_material, canonical_json, digest
@@ -211,6 +212,37 @@ def _links(db, ident):
             yield term, {u.strip() for u in scope.split(',')}
 
 
+def _equation_clue(run):
+    """Only inspect simple equalities in one native equation. Images may be formula previews."""
+    if run['kind'] != 'omml' or '=' not in run.get('text', ''):
+        return None
+    text = ''.join(run['text'].split()).replace('−', '-')
+    delta = re.fullmatch(r'Δ([A-Za-z])=([A-Za-z]\d)-([A-Za-z]\d)', text)
+    radial = re.fullmatch(r'[FTN][A-Za-z\d]?[-+](m\d?)g=(m\d?)v[A-Za-z\d]?2[A-Za-z]', text)
+    if not ((delta and delta[1] in (delta[2][0], delta[3][0]) and delta[2][0] != delta[3][0])
+            or (radial and radial[1] != radial[2])):
+        return None
+
+    # A flattened power and a subscript can look identical. Confirm the native structure.
+    from xml.etree import ElementTree as ET
+    try:
+        node = ET.fromstring(run.get('xml', ''))
+    except ET.ParseError:
+        return None
+    ns = '{http://schemas.openxmlformats.org/officeDocument/2006/math}'
+
+    def value(elem):
+        return ''.join(''.join(t.text or '' for t in elem.iter(ns+'t')).split()).replace('−', '-')
+
+    if value(node) != text:
+        return None
+    if delta and [value(e) for e in node.iter(ns+'sSub')] == [delta[2], delta[3]]:
+        return f'变化量 Δ{delta[1]} 的差式出现 {delta[2]} 和 {delta[3]}，核对原式中两项的量符与下标'
+    if (radial and any(value(e) in radial.groups() for e in node.iter(ns+'sSub'))
+            and any(value(e) == '2' for n in node.iter(ns+'num') for e in n.iter(ns+'sup'))):
+        return f'径向方程的重力项用 {radial[1]}，向心项用 {radial[2]}，核对是否为同一物体的质量'
+
+
 def _hints(db, card):
     """Triage only the selected card. A clue is not a physics verdict."""
     hints = []
@@ -233,6 +265,28 @@ def _hints(db, card):
     stem = ''.join(map(block_text, card['stem']))
     prompt = ''.join(map(block_text, prompt_blocks(card)))
     solution = ''.join(map(block_text, card['solution']))
+    for source, blocks in [('答案', card['answer']), ('解析', card['solution'])]:
+        unit = 'common'
+        for block in blocks:
+            marker = re.match(r'\s*[（(](\d+)[）)]', block_text(block))
+            if marker:
+                unit = marker[1] if marker[1] in parts else 'common'
+            if clue := next(filter(None, map(_equation_clue, all_runs([block]))), None):
+                flag([unit], source + '的' + clue, 'focus')
+                break
+    if ('磁场' in prompt and re.search('轨迹|圆心', solution) and '左手定则' in solution
+            and any(figures(card['solution'])) and any(figures(prompt_blocks(card)))
+            and not re.search('洛伦兹力.{0,5}向[上下左右]', solution)):
+        flag(['common'], '对照题图和解析图，按电荷正负、入射速度和磁场方向核对偏转侧和圆心位置')
+    for previous, current in zip(card['parts'], card['parts'][1:]):
+        prior = ''.join(map(block_text, previous['blocks'])).strip()
+        question = ''.join(map(block_text, current['blocks'])).strip()
+        if (question.startswith(('若', '如果', '假如')) and re.search('等温|温度保持不变|温度不变', question)
+                and not re.search('初态|初始|原来|恢复|上问|第.{1,4}问|此时|接着|继续|在此基础', question)
+                and re.search('升温|降温|加热|冷却|温度.{0,4}(?:升高|降低|下降|上升|变化)', prior)
+                and not prior.startswith(('若', '如果', '假如'))):
+            flag([str(previous['part_id']), str(current['part_id'])],
+                 '前问改变温度，后问要求等温，核对从初态或前问末态出发是否影响得分')
     if parts and '或' not in prompt:
         answer = ''.join(map(block_text, card['answer']))
         alternatives = answer if '或' in answer else solution
